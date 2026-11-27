@@ -25,7 +25,7 @@
 #include <string.h>
 
 #define TITLE   L"SchShadow"
-#define VERSION "1.0"
+#define VERSION "1.1"
 #define SHADOW  L"\\Windows\\schannel.dll"
 #ifndef FILE_ATTRIBUTE_INROM
 #define FILE_ATTRIBUTE_INROM 0x00000040
@@ -102,8 +102,42 @@ static const WCHAR* NAMES[] = {
     L"SslCrackCertificate", L"SslFreeCertificate", L"SslGetMaximumKeySize", L"SslGetDefaultIssuers",
     L"SslEmptyCacheW", L"SslEmptyCacheA", L"SslGenerateRandomBits", L"SslLoadCertificate", L"SslFreeCustomBuffer",
     L"SslGetServerIdentity", L"SslGenerateKeyPair", L"SslCrackCertificateEx", L"SpLsaModeInitialize",
-    L"SpUserModeInitialize", L"InitSecurityInterface", L"SchannelInit", L"SslInitialize", L"DllMain", NULL
+    L"SpUserModeInitialize", L"InitSecurityInterface",
+    L"AcquireCredentialsHandleA", L"EnumerateSecurityPackagesA", L"InitializeSecurityContextA", L"QueryContextAttributesA",
+    L"QueryCredentialsAttributesA", L"QuerySecurityPackageInfoA", L"QuerySecurityContextToken", L"ExportSecurityContext",
+    L"ImportSecurityContextA", L"ImportSecurityContextW", L"AddCredentialsA", L"AddCredentialsW",
+    L"SetContextAttributesA", L"SetContextAttributesW", L"SetCredentialsAttributesA", L"SetCredentialsAttributesW",
+    L"FreeCredentialHandle", L"SslEmptyCache", L"SslGetExtensions", L"SslDeserializeCertificateStore",
+    L"SealMessageA", L"UnsealMessageA", L"GetSecurityUserInfo", L"SslCrackCertificateA", L"SchannelInit", L"SslInitialize", L"DllMain", NULL
 };
+
+/* Which ROM export sits in each slot of the ROM's own ANSI function table. */
+static void dump_rom_table(HMODULE m)
+{
+    static const char* SLOTS[26] = {
+        "EnumerateSecurityPackagesA", "QueryCredentialsAttributesA", "AcquireCredentialsHandleA", "FreeCredentialsHandle",
+        "Reserved2", "InitializeSecurityContextA", "AcceptSecurityContext", "CompleteAuthToken", "DeleteSecurityContext",
+        "ApplyControlToken", "QueryContextAttributesA", "ImpersonateSecurityContext", "RevertSecurityContext",
+        "MakeSignature", "VerifySignature", "FreeContextBuffer", "QuerySecurityPackageInfoA", "Reserved3", "Reserved4",
+        "Reserved5", "Reserved6", "Reserved7", "Reserved8", "QuerySecurityContextToken", "EncryptMessage", "DecryptMessage" };
+    typedef struct { unsigned long dwVersion; void* fn[26]; } TableA;
+    typedef TableA* (WINAPI *InitA)(void);
+    InitA init = (InitA)GetProcAddress(m, L"InitSecurityInterfaceA");
+    TableA* t;
+    int i, ord;
+    if (init == NULL) { logline("ROM InitSecurityInterfaceA: not found"); return; }
+    t = init();
+    if (t == NULL) { logline("ROM InitSecurityInterfaceA: returned NULL"); return; }
+    logline("ROM ANSI function table: version %lu", t->dwVersion);
+    for (i = 0; i < 26; i++) {
+        int found = 0;
+        if (t->fn[i] == NULL) { logline("  slot %2d %-27s empty", i, SLOTS[i]); continue; }
+        for (ord = 1; ord <= 48; ord++)
+            if ((void*)GetProcAddress(m, (LPCWSTR)MAKEINTRESOURCE(ord)) == t->fn[i]) { found = ord; break; }
+        if (found) logline("  slot %2d %-27s = ordinal %d", i, SLOTS[i], found);
+        else logline("  slot %2d %-27s = an unexported function", i, SLOTS[i]);
+    }
+}
 
 static void map_rom_exports(void)
 {
@@ -123,6 +157,7 @@ static void map_rom_exports(void)
             if (GetProcAddress(m, NAMES[i]) == p) { name = a8(NAMES[i]); break; }
         logline("  ordinal %2d = %s", ord, name ? name : "(a name not in our list)");
     }
+    dump_rom_table(m);
     FreeLibrary(m);
 }
 
@@ -142,6 +177,7 @@ static void child_test(void)
         HINTERNET h;
         DWORD t0 = GetTickCount();
         logline("[test process] WinINet %s", a8(urls[i]));
+        /* (if no result line follows, WinINet crashed this process) */
         h = InternetOpenUrl(inet, urls[i], NULL, 0, INTERNET_FLAG_RELOAD | INTERNET_FLAG_NO_CACHE_WRITE, 0);
         if (h) { logline("[test process]   OK after %lu ms (the ROM SChannel must have handled it)", GetTickCount() - t0); InternetCloseHandle(h); }
         else logline("[test process]   failed: error %lu after %lu ms", GetLastError(), GetTickCount() - t0);

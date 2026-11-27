@@ -40,6 +40,12 @@ already uses.
 - **The built-in TLS** offers only RSA key exchange with AES-CBC, RC4, DES,
   3DES and export ciphers (no ECDHE). Servers that require TLS 1.1+ fail.
 
+- **A RAM file can stand in for the ROM `schannel.dll`.** Copied to
+  `\Windows\schannel.dll`, it is loaded instead of the ROM module, and deleting
+  it brings the ROM copy back (SchShadow 1.0).
+- **WinINet uses the ANSI SSPI interface** (`InitSecurityInterfaceA`), not the
+  Unicode one.
+
 ## Running the shadow test
 
 Install **SchShadow** from App Store (or copy `SchShadow.exe` and

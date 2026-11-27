@@ -238,6 +238,110 @@ SECURITY_STATUS SEC_ENTRY UnsealMessage(PCtxtHandle ctx, PSecBufferDesc d, unsig
     return stub_verify(ctx, d, seq, q);
 }
 
+/* ---- the ANSI side (what WinINet asks for) ---------------------------------- */
+
+static const char* s8(const char* a) { return a ? a : "(null)"; }
+
+/* SecPkgInfoA: same layout as the W one, with char strings. */
+typedef struct { unsigned long fCapabilities; unsigned short wVersion, wRPCID; unsigned long cbMaxToken;
+                 char* Name; char* Comment; } PkgInfoA;
+
+static PkgInfoA* make_pkg_a(void)
+{
+    static const char name[] = "Microsoft Unified Security Protocol Provider";
+    static const char comment[] = "CeTls stub (logging only)";
+    BYTE* p = (BYTE*)LocalAlloc(LPTR, sizeof(PkgInfoA) + sizeof(name) + sizeof(comment));
+    PkgInfoA* info = (PkgInfoA*)p;
+    if (p == NULL) return NULL;
+    info->fCapabilities = 0x000005b3;
+    info->wVersion = 1;
+    info->wRPCID = 14;
+    info->cbMaxToken = 32768;
+    info->Name = (char*)(p + sizeof(PkgInfoA));
+    memcpy(info->Name, name, sizeof(name));
+    info->Comment = (char*)(p + sizeof(PkgInfoA) + sizeof(name));
+    memcpy(info->Comment, comment, sizeof(comment));
+    return info;
+}
+
+SECURITY_STATUS SEC_ENTRY Stub_EnumerateSecurityPackagesA(unsigned long* count, PkgInfoA** pkgs)
+{
+    logline("EnumerateSecurityPackagesA");
+    if (count) *count = 1;
+    if (pkgs) *pkgs = make_pkg_a();
+    return SEC_E_OK;
+}
+
+SECURITY_STATUS SEC_ENTRY Stub_QuerySecurityPackageInfoA(char* name, PkgInfoA** pkg)
+{
+    logline("QuerySecurityPackageInfoA(\"%s\")", s8(name));
+    if (pkg) *pkg = make_pkg_a();
+    return SEC_E_OK;
+}
+
+static void log_cred(void* authData)
+{
+    if (authData) {
+        SCHANNEL_CRED* c = (SCHANNEL_CRED*)authData;
+        unsigned long i;
+        logline("    SCHANNEL_CRED: version %lu, %lu cert(s), root store %p, %lu mapper(s), %lu alg(s)",
+                c->dwVersion, c->cCreds, c->hRootStore, c->cMappers, c->cSupportedAlgs);
+        logline("    protocols 0x%08lx, cipher strength %lu..%lu, session lifespan %lu, flags 0x%08lx",
+                c->grbitEnabledProtocols, c->dwMinimumCipherStrength, c->dwMaximumCipherStrength,
+                c->dwSessionLifespan, c->dwFlags);
+        for (i = 0; i < c->cSupportedAlgs && i < 16 && c->palgSupportedAlgs; i++)
+            logline("    alg 0x%04x", c->palgSupportedAlgs[i]);
+    } else
+        logline("    no SCHANNEL_CRED");
+}
+
+SECURITY_STATUS SEC_ENTRY Stub_AcquireCredentialsHandleA(char* principal, char* package, unsigned long use,
+                                                          void* logonId, void* authData, SEC_GET_KEY_FN getKey,
+                                                          void* getKeyArg, PCredHandle cred, PTimeStamp expiry)
+{
+    (void)logonId; (void)getKey; (void)getKeyArg;
+    logline("AcquireCredentialsHandleA(principal \"%s\", package \"%s\", use 0x%lx)", s8(principal), s8(package), use);
+    log_cred(authData);
+    if (cred) { cred->dwLower = 0x5c5c; cred->dwUpper = 1; }
+    if (expiry) { expiry->LowPart = 0xffffffff; expiry->HighPart = 0x7fffffff; }
+    return SEC_E_OK;
+}
+
+SECURITY_STATUS SEC_ENTRY Stub_QueryCredentialsAttributesA(PCredHandle cred, unsigned long attr, void* buf)
+{
+    (void)cred; (void)buf;
+    logline("QueryCredentialsAttributesA(attribute %lu)", attr);
+    return SEC_E_UNSUPPORTED_FUNCTION;
+}
+
+SECURITY_STATUS SEC_ENTRY Stub_InitializeSecurityContextA(PCredHandle cred, PCtxtHandle ctx, char* target,
+                                                           unsigned long req, unsigned long r1, unsigned long rep,
+                                                           PSecBufferDesc in, unsigned long r2, PCtxtHandle newCtx,
+                                                           PSecBufferDesc out, unsigned long* attrs, PTimeStamp expiry)
+{
+    (void)r1; (void)r2; (void)newCtx; (void)attrs; (void)expiry;
+    logline("InitializeSecurityContextA(credential %s, context %s, target \"%s\", requests 0x%08lx, data rep %lu)",
+            cred ? "given" : "none", ctx ? "existing" : "new", s8(target), req, rep);
+    log_bufdesc("input", in);
+    log_bufdesc("output", out);
+    logline("    -> SEC_E_INTERNAL_ERROR (stub: no TLS here)");
+    return SEC_E_INTERNAL_ERROR;
+}
+
+SECURITY_STATUS SEC_ENTRY Stub_QueryContextAttributesA(PCtxtHandle ctx, unsigned long attr, void* buf)
+{
+    (void)ctx; (void)buf;
+    logline("QueryContextAttributesA(attribute 0x%lx)", attr);
+    return SEC_E_UNSUPPORTED_FUNCTION;
+}
+
+static SECURITY_STATUS SEC_ENTRY stub_token(PCtxtHandle ctx, void** token)
+{
+    (void)ctx; if (token) *token = NULL;
+    logline("QuerySecurityContextToken");
+    return SEC_E_UNSUPPORTED_FUNCTION;
+}
+
 /* ---- the function table ------------------------------------------------------ */
 
 static SecurityFunctionTableW g_table;
@@ -263,15 +367,47 @@ PSecurityFunctionTableW SEC_ENTRY InitSecurityInterfaceW(void)
     g_table.VerifySignature = stub_verify;
     g_table.FreeContextBuffer = FreeContextBuffer;
     g_table.QuerySecurityPackageInfoW = QuerySecurityPackageInfoW;
+    g_table.Reserved3 = (void*)SealMessage;     /* SealMessage / UnsealMessage in older SSPI */
+    g_table.Reserved4 = (void*)UnsealMessage;
     g_table.EncryptMessage = stub_sign;
     g_table.DecryptMessage = stub_verify;
     return &g_table;
 }
 
+/* The ANSI table, slot by slot in the order of the CE SDK's SecurityFunctionTableA
+ * (field names differ between SDKs, so it is filled by position). */
+static struct { unsigned long dwVersion; void* fn[26]; } g_table_a;
+
 PSecurityFunctionTableA SEC_ENTRY InitSecurityInterfaceA(void)
 {
-    logline("InitSecurityInterfaceA -> NULL");
-    return NULL;
+    void** f = g_table_a.fn;
+    logline("InitSecurityInterfaceA");
+    memset(&g_table_a, 0, sizeof(g_table_a));
+    g_table_a.dwVersion = 1;
+    f[0]  = (void*)Stub_EnumerateSecurityPackagesA;
+    f[1]  = (void*)Stub_QueryCredentialsAttributesA;
+    f[2]  = (void*)Stub_AcquireCredentialsHandleA;
+    f[3]  = (void*)FreeCredentialsHandle;
+    /* f[4] Reserved2 */
+    f[5]  = (void*)Stub_InitializeSecurityContextA;
+    f[6]  = (void*)AcceptSecurityContext;
+    f[7]  = (void*)stub_complete;
+    f[8]  = (void*)DeleteSecurityContext;
+    f[9]  = (void*)ApplyControlToken;
+    f[10] = (void*)Stub_QueryContextAttributesA;
+    f[11] = (void*)stub_ctx;
+    f[12] = (void*)stub_ctx;
+    f[13] = (void*)stub_sign;
+    f[14] = (void*)stub_verify;
+    f[15] = (void*)FreeContextBuffer;
+    f[16] = (void*)Stub_QuerySecurityPackageInfoA;
+    f[17] = (void*)SealMessage;                  /* Reserved3 */
+    f[18] = (void*)UnsealMessage;                /* Reserved4 */
+    /* f[19..22] Reserved5..8 */
+    f[23] = (void*)stub_token;
+    f[24] = (void*)stub_sign;                    /* EncryptMessage */
+    f[25] = (void*)stub_verify;                  /* DecryptMessage */
+    return (PSecurityFunctionTableA)&g_table_a;
 }
 
 /* SChannel's own helpers: logged; they report failure. */

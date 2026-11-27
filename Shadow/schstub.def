@@ -19,4 +19,10 @@ EXPORTS
     SslFreeCertificate=Stub_SslFreeCertificate
     SslGetMaximumKeySize=Stub_SslGetMaximumKeySize
     SslGetDefaultIssuers=Stub_SslGetDefaultIssuers
+    EnumerateSecurityPackagesA=Stub_EnumerateSecurityPackagesA
+    QuerySecurityPackageInfoA=Stub_QuerySecurityPackageInfoA
+    AcquireCredentialsHandleA=Stub_AcquireCredentialsHandleA
+    QueryCredentialsAttributesA=Stub_QueryCredentialsAttributesA
+    InitializeSecurityContextA=Stub_InitializeSecurityContextA
+    QueryContextAttributesA=Stub_QueryContextAttributesA
     SchStubMarker
