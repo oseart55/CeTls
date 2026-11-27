@@ -48,7 +48,7 @@ static const char* probe_narrow(LPCWSTR w)
 #endif
 
 #define TITLE L"TlsProbe"
-#define VERSION "1.2"
+#define VERSION "1.3"
 
 #ifndef FILE_ATTRIBUTE_INROM
 #define FILE_ATTRIBUTE_INROM      0x00000040
@@ -75,7 +75,10 @@ static HANDLE g_log = INVALID_HANDLE_VALUE;
 static void out(const char* s)
 {
     DWORD w;
-    if (g_log != INVALID_HANDLE_VALUE) WriteFile(g_log, s, (DWORD)strlen(s), &w, NULL);
+    if (g_log != INVALID_HANDLE_VALUE) {
+        WriteFile(g_log, s, (DWORD)strlen(s), &w, NULL);
+        FlushFileBuffers(g_log);    /* a hang or crash still leaves everything so far on disk */
+    }
 }
 
 static void outf(const char* fmt, ...)
@@ -472,10 +475,13 @@ static int CALLBACK probe_hook(DWORD type, LPVOID arg, DWORD chainLen, LPBLOB ch
     return SSL_ERR_OKAY;   /* diagnostic only: accept, so the handshake can be observed */
 }
 
+static volatile SOCKET g_probeSock = INVALID_SOCKET;
+
 static void probe_secure_socket(void)
 {
     WSADATA wsa;
     SOCKET s;
+    DWORD tmo = 15000;
     struct hostent* he;
     struct sockaddr_in a;
     DWORD on = SO_SEC_SSL, got = 0;
@@ -499,10 +505,15 @@ static void probe_secure_socket(void)
     own_net_paths();
 
     if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) { outf("WSAStartup failed\r\n"); return; }
+    out("looking up www.howsmyssl.com...\r\n");
     he = gethostbyname(host);
     if (he == NULL) { outf("DNS for %s failed (%d)\r\n", host, WSAGetLastError()); WSACleanup(); return; }
     s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (s == INVALID_SOCKET) { outf("socket failed (%d)\r\n", WSAGetLastError()); WSACleanup(); return; }
+    g_probeSock = s;
+    r = setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char*)&tmo, sizeof(tmo));
+    r |= setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, (const char*)&tmo, sizeof(tmo));
+    outf("15 s send/receive timeouts %s\r\n", r == 0 ? "set" : "not supported");
     r = setsockopt(s, SOL_SOCKET, SO_SECURE, (const char*)&on, sizeof(on));
     outf("setsockopt(SO_SECURE, SO_SEC_SSL) -> %d (%d)\r\n", r, r ? WSAGetLastError() : 0);
     out("Networking modules after SO_SECURE:\r\n");
@@ -519,11 +530,14 @@ static void probe_secure_socket(void)
     a.sin_family = AF_INET;
     a.sin_port = htons(443);
     memcpy(&a.sin_addr, he->h_addr_list[0], 4);
+    out("connecting to port 443 (the TLS handshake happens here)...\r\n");
     r = connect(s, (struct sockaddr*)&a, sizeof(a));
     outf("connect (handshake) -> %d (%d)\r\n", r, r ? WSAGetLastError() : 0);
     if (r == 0) {
+        out("sending the request...\r\n");
         r = send(s, req, (int)strlen(req), 0);
         outf("send -> %d\r\n", r);
+        out("reading the reply...\r\n");
         while (total < (int)sizeof(resp) - 1 && (r = recv(s, resp + total, sizeof(resp) - 1 - total, 0)) > 0) total += r;
         resp[total] = 0;
         {
@@ -534,6 +548,7 @@ static void probe_secure_socket(void)
             else if (body) outf("  body starts: %.200s\r\n", body + 4);
         }
     }
+    g_probeSock = INVALID_SOCKET;
     closesocket(s);
     out("Networking modules after the connection:\r\n");
     own_net_paths();
@@ -663,6 +678,33 @@ static void probe_wininet(void)
 
 /* ---- main ------------------------------------------------------------------ */
 
+/* The by-hand secure socket can block (connect, handshake, recv), so it runs
+   on its own thread; after 45 s the main thread closes its socket and moves on. */
+static DWORD WINAPI secure_socket_thread(LPVOID unused)
+{
+    (void)unused;
+#ifdef _MSC_VER
+    __try { probe_secure_socket(); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { outf("\r\n!! secure socket test crashed (exception 0x%08lx)\r\n", GetExceptionCode()); }
+#else
+    probe_secure_socket();
+#endif
+    return 0;
+}
+
+static void run_secure_socket_capped(void)
+{
+    HANDLE t = CreateThread(NULL, 0, secure_socket_thread, NULL, 0, NULL);
+    if (t == NULL) { out("couldn't start the secure socket test thread\r\n"); return; }
+    if (WaitForSingleObject(t, 45000) == WAIT_TIMEOUT) {
+        SOCKET s = g_probeSock;
+        out("\r\n!! the secure socket test was still blocked after 45 s - the line above shows where. Giving up on it.\r\n");
+        if (s != INVALID_SOCKET) closesocket(s);
+        WaitForSingleObject(t, 5000);
+    }
+    CloseHandle(t);
+}
+
 /* Runs one section; a crash inside it is logged instead of ending the probe. */
 typedef void (*probe_fn)(void);
 static void run(probe_fn f, const char* name)
@@ -702,7 +744,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPWSTR cmdLine, int show)
     run(probe_device, "device");
     /* The by-hand secure socket and the catalog first, while nothing else
        has loaded networking DLLs into this process. */
-    run(probe_secure_socket, "secure socket");
+    run_secure_socket_capped();
     run(probe_catalog, "Winsock catalog");
     /* WinINet first, before this probe loads secur32/schannel itself: the
        modules present afterwards show what WinINet's TLS really uses. */
