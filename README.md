@@ -73,7 +73,13 @@ already uses.
   *partial chain* of one element (it can't find the intermediates the server
   sent), and WinINet reports unknown CA and name mismatch. 1.0.2 keeps the
   certificate store open for the connection's life instead of closing it
-  straight away, and logs how the sent certificates link up.
+  straight away, and logs how the sent certificates link up. Its log: with the store kept open crypt32 trusts
+  the chains of howsmyssl, raw.githubusercontent.com (ISRG Root X1) and Google
+  (GlobalSign Root CA); GitHub's chain ends at Sectigo Root R46, which the
+  device doesn't have. WinINet now reports only "name doesn't match" (12038),
+  even for an exact match. 1.0.3 traces every attribute WinINet asks for, the
+  buffers it passes to EncryptMessage / DecryptMessage, and crypt32's own SSL
+  policy check with the host name.
 
 ## CeTls itself
 

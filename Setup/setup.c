@@ -20,7 +20,7 @@
 #include <stdio.h>
 #include <string.h>
 
-#define VERSION "1.0.2"
+#define VERSION "1.0.3"
 #define TITLE L"CeTls"
 #define TARGET L"\\Windows\\schannel.dll"
 #define CLEANUP_EXE L"\\Windows\\CeTlsCleanup.exe"
@@ -264,8 +264,9 @@ static void diagnose(HINTERNET inet, int i, HINTERNET req)
     for (k = 0; IGN[k].name; k++) {
         HINTERNET c2, r2;
         DWORD e2 = send_site(inet, i, IGN[k].flag, &c2, &r2);
-        logline("[test]   ignoring only the %s check: %s", IGN[k].name,
-                e2 == 0 ? "OK  <-- the failing check" : is_cert_error(e2) ? "still a certificate error" : "another error");
+        if (e2 == 0) logline("[test]   ignoring only the %s check: OK  <-- the failing check", IGN[k].name);
+        else logline("[test]   ignoring only the %s check: %s %lu", IGN[k].name,
+                     is_cert_error(e2) ? "still a certificate error," : "a different error:", e2);
         close_site(c2, r2);
     }
 }

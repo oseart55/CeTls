@@ -40,8 +40,8 @@
 #include <wolfssl/error-ssl.h>
 #include <wolfssl/wolfcrypt/error-crypt.h>
 
-#define CETLS_VERSION 0x00010002          /* 1.0.2 */
-#define CETLS_VERSION_TEXT "1.0.2"
+#define CETLS_VERSION 0x00010003          /* 1.0.3 */
+#define CETLS_VERSION_TEXT "1.0.3"
 
 #define CRED_MAGIC 0x43544c43             /* 'CTLC' */
 #define CTX_MAGIC  0x43544c58             /* 'CTLX' */
@@ -77,7 +77,7 @@
 static const char PACKAGE_A[] = "Microsoft Unified Security Protocol Provider";
 static const WCHAR PACKAGE_W[] = L"Microsoft Unified Security Protocol Provider";
 static const char COMMENT_A[] = "CeTls " CETLS_VERSION_TEXT " (wolfSSL)";
-static const WCHAR COMMENT_W[] = L"CeTls " L"1.0.2" L" (wolfSSL)";
+static const WCHAR COMMENT_W[] = L"CeTls " L"1.0.3" L" (wolfSSL)";
 
 /* RSA-authenticated suites only (see user_settings.h), strongest first; static
  * RSA and CBC last, for old servers. */
@@ -107,6 +107,8 @@ typedef struct {
     BYTE* plain;              /* MAX_PLAIN scratch for DecryptMessage */
     int chainLogged;
     HCERTSTORE store;         /* the server's chain, kept open for the connection's life */
+    DWORD attrsSeen[4];       /* trace: which QueryContextAttributes calls were logged */
+    int encLogged, decLogged; /* trace: first Encrypt/Decrypt layout logged */
     PCCERT_CONTEXT leaf;
     DWORD started;            /* GetTickCount at the first call */
 } Ctx;
@@ -697,14 +699,67 @@ SECURITY_STATUS SEC_ENTRY P_QuerySecurityContextToken(PCtxtHandle h, void** toke
 
 /* ---- data ----------------------------------------------------------------------- */
 
+static void log_layout(Ctx* c, const char* what, PSecBufferDesc d, SECURITY_STATUS s)
+{
+    char b[300];
+    unsigned long i;
+    int n = 0;
+    b[0] = 0;
+    for (i = 0; d && d->pBuffers && i < d->cBuffers && i < 8; i++)
+        n += _snprintf(b + n, sizeof(b) - n - 1, " [%lu] type %lu, %lu bytes%s", i, d->pBuffers[i].BufferType & ~SECBUFFER_ATTRMASK,
+                       d->pBuffers[i].cbBuffer, d->pBuffers[i].pvBuffer ? "" : " (no memory)");
+    b[sizeof(b) - 1] = 0;
+    logline("%s: %s -> 0x%08lx:%s", c->host, what, (unsigned long)s, n ? b : " no buffers");
+}
+
+static SECURITY_STATUS encrypt2(Ctx* c, PSecBufferDesc d);
+static SECURITY_STATUS decrypt2(Ctx* c, PSecBufferDesc d);
+
 SECURITY_STATUS SEC_ENTRY P_EncryptMessage(PCtxtHandle h, unsigned long qop, PSecBufferDesc d, unsigned long seq)
 {
     Ctx* c = get_ctx(h);
+    SECURITY_STATUS s;
+    char before[300];
+    (void)qop; (void)seq;
+    if (c == NULL) return SEC_E_INVALID_HANDLE;
+    before[0] = 0;
+    if (!c->encLogged && d && d->pBuffers) {
+        unsigned long i;
+        int n = 0;
+        for (i = 0; i < d->cBuffers && i < 8; i++)
+            n += _snprintf(before + n, sizeof(before) - n - 1, " [%lu] type %lu, %lu bytes", i,
+                           d->pBuffers[i].BufferType & ~SECBUFFER_ATTRMASK, d->pBuffers[i].cbBuffer);
+        before[sizeof(before) - 1] = 0;
+    }
+    s = encrypt2(c, d);
+    if (!c->encLogged || s != SEC_E_OK) {
+        if (!c->encLogged) logline("%s: first EncryptMessage, given:%s", c->host, before);
+        c->encLogged = 1;
+        log_layout(c, "EncryptMessage", d, s);
+    }
+    return s;
+}
+
+SECURITY_STATUS SEC_ENTRY P_DecryptMessage(PCtxtHandle h, PSecBufferDesc d, unsigned long seq, unsigned long* qop)
+{
+    Ctx* c = get_ctx(h);
+    SECURITY_STATUS s;
+    (void)seq;
+    if (qop) *qop = 0;
+    if (c == NULL) return SEC_E_INVALID_HANDLE;
+    s = decrypt2(c, d);
+    if (c->decLogged < 3 || (s != SEC_E_OK && s != SEC_E_INCOMPLETE_MESSAGE && s != SEC_I_CONTEXT_EXPIRED)) {
+        c->decLogged++;
+        log_layout(c, "DecryptMessage", d, s);
+    }
+    return s;
+}
+
+static SECURITY_STATUS encrypt2(Ctx* c, PSecBufferDesc d)
+{
     PSecBuffer hdr, data, trl;
     DWORD capH, capD, capT, total, hl, tl;
     int ret;
-    (void)qop; (void)seq;
-    if (c == NULL) return SEC_E_INVALID_HANDLE;
     if (!c->open || c->closed) return SEC_E_CONTEXT_EXPIRED;
     hdr = find_buf(d, SECBUFFER_STREAM_HEADER);
     data = find_buf(d, SECBUFFER_DATA);
@@ -743,17 +798,13 @@ SECURITY_STATUS SEC_ENTRY P_EncryptMessage(PCtxtHandle h, unsigned long qop, PSe
     return SEC_E_OK;
 }
 
-SECURITY_STATUS SEC_ENTRY P_DecryptMessage(PCtxtHandle h, PSecBufferDesc d, unsigned long seq, unsigned long* qop)
+static SECURITY_STATUS decrypt2(Ctx* c, PSecBufferDesc d)
 {
-    Ctx* c = get_ctx(h);
     PSecBuffer b;
     BYTE* p;
     DWORD n, need = 0, used;
     long whole;
     int ret, err;
-    (void)seq;
-    if (qop) *qop = 0;
-    if (c == NULL) return SEC_E_INVALID_HANDLE;
     if (!c->open) return SEC_E_CONTEXT_EXPIRED;
     if (d == NULL || d->cBuffers < 2 || d->pBuffers == NULL) return SEC_E_INVALID_TOKEN;
     b = find_buf(d, SECBUFFER_DATA);
@@ -879,6 +930,48 @@ static void chain_verdict(Ctx* c, const char* label, PCCERT_CONTEXT leaf)
     CertFreeCertificateChain(chain);
 }
 
+/* crypt32's SSL policy check (what a WinINet name check would use), looked up at
+ * run time: the CE SDK's crypt32.lib doesn't list it. */
+static void ssl_policy(Ctx* c, PCCERT_CONTEXT leaf)
+{
+    typedef BOOL (WINAPI *PolicyFn)(LPCSTR, PCCERT_CHAIN_CONTEXT, PCERT_CHAIN_POLICY_PARA, PCERT_CHAIN_POLICY_STATUS);
+    HMODULE m = LoadLibrary(L"crypt32.dll");
+    PolicyFn policy = m ? (PolicyFn)GetProcAddress(m, L"CertVerifyCertificateChainPolicy") : NULL;
+    CERT_CHAIN_PARA para;
+    PCCERT_CHAIN_CONTEXT chain = NULL;
+    WCHAR host[256];
+    if (policy == NULL) {
+        logline("%s:   SSL policy check: crypt32 doesn't export CertVerifyCertificateChainPolicy", c->host);
+        if (m) FreeLibrary(m);
+        return;
+    }
+    MultiByteToWideChar(CP_ACP, 0, c->host, -1, host, 256);
+    memset(&para, 0, sizeof(para));
+    para.cbSize = sizeof(para);
+    if (CertGetCertificateChain(NULL, leaf, NULL, leaf->hCertStore, &para, 0, NULL, &chain)) {
+        HTTPSPolicyCallbackData https;
+        CERT_CHAIN_POLICY_PARA pp;
+        CERT_CHAIN_POLICY_STATUS ps;
+        memset(&https, 0, sizeof(https));
+        https.cbStruct = sizeof(https);
+        https.dwAuthType = 2;                          /* AUTHTYPE_SERVER */
+        https.pwszServerName = host;
+        memset(&pp, 0, sizeof(pp));
+        pp.cbSize = sizeof(pp);
+        pp.pvExtraPolicyPara = &https;
+        memset(&ps, 0, sizeof(ps));
+        ps.cbSize = sizeof(ps);
+        if (policy(CERT_CHAIN_POLICY_SSL, chain, &pp, &ps))
+            logline("%s:   SSL policy check for \"%s\": error 0x%08lx%s", c->host, c->host, ps.dwError,
+                    ps.dwError == 0 ? " (passes)" : ps.dwError == 0x800B010F ? " (CERT_E_CN_NO_MATCH: name)" :
+                    ps.dwError == 0x800B0109 ? " (CERT_E_UNTRUSTEDROOT)" : "");
+        else
+            logline("%s:   SSL policy check failed to run (0x%08lx)", c->host, GetLastError());
+        CertFreeCertificateChain(chain);
+    }
+    FreeLibrary(m);
+}
+
 /* Once per connection: what the server sent, how the certificates link up, and
  * what crypt32 makes of the chain - the chain building WinINet's own check does.
  * The second verdict uses a copy whose store was closed straight away (what
@@ -887,6 +980,7 @@ static void log_chain(Ctx* c, WOLFSSL_X509_CHAIN* sent, int count)
 {
     PCCERT_CONTEXT x = NULL, certs[8];
     int i, j, n = 0;
+    (void)sent;
     while ((x = CertEnumCertificatesInStore(c->store, x)) != NULL && n < 8)
         certs[n++] = CertDuplicateCertificateContext(x);
     if (x) CertFreeCertificateContext(x);
@@ -903,22 +997,8 @@ static void log_chain(Ctx* c, WOLFSSL_X509_CHAIN* sent, int count)
                 issuerSent ? "is one of the others" : "not sent (must be in the device's stores)");
     }
     for (i = 0; i < n; i++) CertFreeCertificateContext(certs[i]);
-    chain_verdict(c, "store kept open", c->leaf);
-    {
-        HCERTSTORE st = CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0, 0, NULL);
-        PCCERT_CONTEXT leaf2 = NULL;
-        if (st) {
-            for (i = 0; i < count; i++) {
-                const BYTE* der = wolfSSL_get_chain_cert(sent, i);
-                int len = wolfSSL_get_chain_length(sent, i);
-                if (der && len > 0)
-                    CertAddEncodedCertificateToStore(st, X509_ASN_ENCODING, der, (DWORD)len, CERT_STORE_ADD_ALWAYS,
-                                                     i == 0 ? &leaf2 : NULL);
-            }
-            CertCloseStore(st, 0);
-            if (leaf2) { chain_verdict(c, "store closed early", leaf2); CertFreeCertificateContext(leaf2); }
-        }
-    }
+    chain_verdict(c, "as handed to WinINet", c->leaf);
+    ssl_policy(c, c->leaf);
 }
 #endif
 
@@ -955,11 +1035,25 @@ static SECURITY_STATUS remote_cert(Ctx* c, PCCERT_CONTEXT* out)
     return SEC_E_OK;
 }
 
+static SECURITY_STATUS query_ctx2(Ctx* c, unsigned long attr, void* buf, int wide);
+
+/* Trace: each attribute a caller asks for, once per connection, with the answer. */
 static SECURITY_STATUS query_ctx(PCtxtHandle h, unsigned long attr, void* buf, int wide)
 {
     Ctx* c = get_ctx(h);
+    SECURITY_STATUS s;
     if (c == NULL) return SEC_E_INVALID_HANDLE;
     if (buf == NULL) return SEC_E_INVALID_PARAMETER;
+    s = query_ctx2(c, attr, buf, wide);
+    if (attr < 128 && !(c->attrsSeen[attr / 32] & (1u << (attr % 32)))) {
+        c->attrsSeen[attr / 32] |= 1u << (attr % 32);
+        logline("%s: QueryContextAttributes%s(0x%lx) -> 0x%08lx", c->host, wide ? "W" : "A", attr, (unsigned long)s);
+    }
+    return s;
+}
+
+static SECURITY_STATUS query_ctx2(Ctx* c, unsigned long attr, void* buf, int wide)
+{
     switch (attr) {
     case SECPKG_ATTR_STREAM_SIZES: {
         SecPkgContext_StreamSizes* s = (SecPkgContext_StreamSizes*)buf;
