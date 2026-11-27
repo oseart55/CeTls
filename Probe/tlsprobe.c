@@ -17,6 +17,8 @@
  *   7. The certificate store Windows uses (root count, expired roots).
  *   8. WinINet against servers that only speak TLS 1.0 / 1.1 / 1.2.
  */
+#include <winsock2.h>
+#include <ws2spi.h>
 #include <windows.h>
 #include <wininet.h>
 #include <tlhelp32.h>
@@ -24,6 +26,7 @@
 #include <sspi.h>
 #include <schnlsp.h>
 #include <wincrypt.h>
+#include <sslsock.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -45,7 +48,7 @@ static const char* probe_narrow(LPCWSTR w)
 #endif
 
 #define TITLE L"TlsProbe"
-#define VERSION "1.1"
+#define VERSION "1.2"
 
 #ifndef FILE_ATTRIBUTE_INROM
 #define FILE_ATTRIBUTE_INROM      0x00000040
@@ -222,7 +225,8 @@ static void probe_registry(void)
 static const WCHAR* TLS_FILES[] = {
     L"schannel.dll", L"secur32.dll", L"sslsock.dll", L"ssllsp.dll", L"wininet.dll",
     L"winhttp.dll", L"urlmon.dll", L"rsaenh.dll", L"crypt32.dll", L"ws2.dll", L"winsock.dll",
-    L"ntlmssp.dll", L"kerberos.dll", L"netui.dll", L"mscoree.dll", NULL
+    L"ntlmssp.dll", L"kerberos.dll", L"netui.dll", L"mscoree.dll", L"CeTlsSpy.dll", L"ws2instl.dll",
+    L"AutoBind_lsp.dll", L"dtpt_lsp.dll", NULL
 };
 
 static void probe_files(void)
@@ -387,6 +391,155 @@ static void own_tls_modules(const char* when)
     out("\r\n");
 }
 
+/* Full paths of the networking modules in this process. */
+static void own_net_paths(void)
+{
+    HANDLE ms = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPNOHEAPS, GetCurrentProcessId());
+    MODULEENTRY32 me;
+    if (ms == INVALID_HANDLE_VALUE) return;
+    memset(&me, 0, sizeof(me));
+    me.dwSize = sizeof(me);
+    if (Module32First(ms, &me))
+        do {
+            if (is_tls_module(me.szModule))
+                outf("  %-16s %s  base 0x%08lx\r\n", u8(me.szModule), u8(me.szExePath), (unsigned long)me.modBaseAddr);
+        } while (Module32Next(ms, &me));
+    CloseToolhelp32Snapshot(ms);
+}
+
+/* ---- 9. Winsock catalog ------------------------------------------------- */
+
+typedef int (WSPAPI *GETPATH_FN)(LPGUID, WCHAR*, LPINT, LPINT);
+
+static void probe_catalog(void)
+{
+    WSADATA wsa;
+    BYTE* buf;
+    DWORD len = 0;
+    int n, i, err = 0;
+    HMODULE ws2;
+    GETPATH_FN getPath = NULL;
+
+    section("9. Winsock protocol catalog");
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) { outf("WSAStartup failed (%d)\r\n", WSAGetLastError()); return; }
+    ws2 = GetModuleHandle(L"ws2.dll");
+    if (ws2) getPath = (GETPATH_FN)GetProcAddress(ws2, L"WSCGetProviderPath");
+    outf("WSCGetProviderPath %s\r\n", getPath ? "available" : "not exported (no DLL paths)");
+
+    n = WSCEnumProtocols(NULL, NULL, &len, &err);
+    if (len == 0) { outf("WSCEnumProtocols: no size (%d, error %d)\r\n", n, err); WSACleanup(); return; }
+    buf = (BYTE*)LocalAlloc(LPTR, len);
+    if (buf == NULL) { WSACleanup(); return; }
+    n = WSCEnumProtocols(NULL, (LPWSAPROTOCOL_INFOW)buf, &len, &err);
+    if (n == SOCKET_ERROR) { outf("WSCEnumProtocols failed (%d)\r\n", err); LocalFree(buf); WSACleanup(); return; }
+    outf("%d catalog entries:\r\n", n);
+    for (i = 0; i < n; i++) {
+        WSAPROTOCOL_INFOW* p = &((LPWSAPROTOCOL_INFOW)buf)[i];
+        WCHAR path[MAX_PATH];
+        int plen = MAX_PATH, perr = 0, k;
+        GUID* g = &p->ProviderId;
+        path[0] = 0;
+        if (getPath) getPath(&p->ProviderId, path, &plen, &perr);
+        outf("  #%lu \"%s\" af %d type %d proto %d chain %d [", p->dwCatalogEntryId, u8(p->szProtocol),
+             p->iAddressFamily, p->iSocketType, p->iProtocol, p->ProtocolChain.ChainLen);
+        for (k = 0; k < p->ProtocolChain.ChainLen && k < MAX_PROTOCOL_CHAIN; k++)
+            outf("%s%lu", k ? " " : "", p->ProtocolChain.ChainEntries[k]);
+        outf("] flags1 0x%08lx provflags 0x%08lx\r\n      provider {%08lx-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x} %s\r\n",
+             p->dwServiceFlags1, p->dwProviderFlags, g->Data1, g->Data2, g->Data3,
+             g->Data4[0], g->Data4[1], g->Data4[2], g->Data4[3], g->Data4[4], g->Data4[5], g->Data4[6], g->Data4[7],
+             path[0] ? u8(path) : (getPath ? "(path lookup failed)" : ""));
+    }
+    LocalFree(buf);
+    WSACleanup();
+}
+
+/* ---- 10. one secure socket, by hand -------------------------------------- */
+
+static int CALLBACK probe_hook(DWORD type, LPVOID arg, DWORD chainLen, LPBLOB chain, DWORD flags)
+{
+    DWORD i;
+    (void)arg;
+    outf("  certificate hook: type %lu, %lu certificate(s), flags 0x%lx\r\n", type, chainLen, flags);
+    for (i = 0; chain && i < chainLen && i < 6; i++) {
+        PCCERT_CONTEXT c = CertCreateCertificateContext(X509_ASN_ENCODING, chain[i].pBlobData, chain[i].cbSize);
+        WCHAR name[128];
+        name[0] = 0;
+        if (c) { CertGetNameString(c, CERT_NAME_SIMPLE_DISPLAY_TYPE, 0, NULL, name, 128); }
+        outf("    %lu: %lu bytes \"%s\" %s\r\n", i, chain[i].cbSize, u8(name),
+             c && c->pCertInfo->SignatureAlgorithm.pszObjId ? c->pCertInfo->SignatureAlgorithm.pszObjId : "");
+        if (c) CertFreeCertificateContext(c);
+    }
+    return SSL_ERR_OKAY;   /* diagnostic only: accept, so the handshake can be observed */
+}
+
+static void probe_secure_socket(void)
+{
+    WSADATA wsa;
+    SOCKET s;
+    struct hostent* he;
+    struct sockaddr_in a;
+    DWORD on = SO_SEC_SSL, got = 0;
+    SSLVALIDATECERTHOOK hook;
+    static const char host[] = "www.howsmyssl.com";
+    static const char req[] = "GET /a/check HTTP/1.0\r\nHost: www.howsmyssl.com\r\nConnection: close\r\n\r\n";
+    char resp[3000];
+    int r, total = 0;
+    WCHAR reg[MAX_PATH];
+    HKEY k;
+    DWORD type, rl = sizeof(reg);
+
+    section("10. One secure socket by hand (SO_SECURE)");
+    reg[0] = 0;
+    if (RegOpenKeyEx(HKEY_LOCAL_MACHINE, L"Comm\\WS2\\LSP\\SSL", 0, 0, &k) == ERROR_SUCCESS) {
+        RegQueryValueEx(k, L"Dll", NULL, &type, (BYTE*)reg, &rl);
+        RegCloseKey(k);
+    }
+    outf("HKLM\\Comm\\WS2\\LSP\\SSL Dll = \"%s\"\r\n", u8(reg));
+    out("Networking modules before the socket:\r\n");
+    own_net_paths();
+
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) { outf("WSAStartup failed\r\n"); return; }
+    he = gethostbyname(host);
+    if (he == NULL) { outf("DNS for %s failed (%d)\r\n", host, WSAGetLastError()); WSACleanup(); return; }
+    s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s == INVALID_SOCKET) { outf("socket failed (%d)\r\n", WSAGetLastError()); WSACleanup(); return; }
+    r = setsockopt(s, SOL_SOCKET, SO_SECURE, (const char*)&on, sizeof(on));
+    outf("setsockopt(SO_SECURE, SO_SEC_SSL) -> %d (%d)\r\n", r, r ? WSAGetLastError() : 0);
+    out("Networking modules after SO_SECURE:\r\n");
+    own_net_paths();
+
+    hook.HookFunc = probe_hook;
+    hook.pvArg = NULL;
+    r = WSAIoctl(s, SO_SSL_SET_VALIDATE_CERT_HOOK, &hook, sizeof(hook), NULL, 0, &got, NULL, NULL);
+    outf("SO_SSL_SET_VALIDATE_CERT_HOOK -> %d (%d)\r\n", r, r ? WSAGetLastError() : 0);
+    r = WSAIoctl(s, SO_SSL_SET_PEERNAME, (LPVOID)host, sizeof(host), NULL, 0, &got, NULL, NULL);
+    outf("SO_SSL_SET_PEERNAME -> %d (%d)\r\n", r, r ? WSAGetLastError() : 0);
+
+    memset(&a, 0, sizeof(a));
+    a.sin_family = AF_INET;
+    a.sin_port = htons(443);
+    memcpy(&a.sin_addr, he->h_addr_list[0], 4);
+    r = connect(s, (struct sockaddr*)&a, sizeof(a));
+    outf("connect (handshake) -> %d (%d)\r\n", r, r ? WSAGetLastError() : 0);
+    if (r == 0) {
+        r = send(s, req, (int)strlen(req), 0);
+        outf("send -> %d\r\n", r);
+        while (total < (int)sizeof(resp) - 1 && (r = recv(s, resp + total, sizeof(resp) - 1 - total, 0)) > 0) total += r;
+        resp[total] = 0;
+        {
+            char* body = strstr(resp, "\r\n\r\n");
+            char* tv = strstr(resp, "\"tls_version\"");
+            outf("received %d bytes%s\r\n", total, total ? "" : " (nothing)");
+            if (tv) { char v[40]; int j; for (j = 0; j < 39 && tv[j] && tv[j] != ','; j++) v[j] = tv[j]; v[j] = 0; outf("  %s\r\n", v); }
+            else if (body) outf("  body starts: %.200s\r\n", body + 4);
+        }
+    }
+    closesocket(s);
+    out("Networking modules after the connection:\r\n");
+    own_net_paths();
+    WSACleanup();
+}
+
 /* ---- 7. certificate store ------------------------------------------------- */
 
 static void probe_certs(void)
@@ -547,9 +700,13 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPWSTR cmdLine, int show)
 
     SetCursor(LoadCursor(NULL, IDC_WAIT));
     run(probe_device, "device");
+    /* The by-hand secure socket and the catalog first, while nothing else
+       has loaded networking DLLs into this process. */
+    run(probe_secure_socket, "secure socket");
+    run(probe_catalog, "Winsock catalog");
     /* WinINet first, before this probe loads secur32/schannel itself: the
        modules present afterwards show what WinINet's TLS really uses. */
-    section("0. Which DLLs does WinINet's TLS load?");
+    section("0. WinINet");
     own_tls_modules("before any HTTPS");
     run(probe_wininet, "WinINet");
     section("0b. After the WinINet tests");
