@@ -20,7 +20,7 @@
 #include <stdio.h>
 #include <string.h>
 
-#define VERSION "1.0.1"
+#define VERSION "1.0.2"
 #define TITLE L"CeTls"
 #define TARGET L"\\Windows\\schannel.dll"
 #define CLEANUP_EXE L"\\Windows\\CeTlsCleanup.exe"

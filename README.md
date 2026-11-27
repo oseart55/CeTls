@@ -69,7 +69,11 @@ already uses.
   (ECDHE-RSA-AES128-GCM, about 300 ms), but WinINet then rejected every
   certificate (12055). Wikipedia has only an ECDSA certificate now, so its
   handshake fails as expected. 1.0.1 logs crypt32's view of each chain and
-  which WinINet check fails.
+  which WinINet check fails. Its log: every handshake fine, but crypt32 builds a
+  *partial chain* of one element (it can't find the intermediates the server
+  sent), and WinINet reports unknown CA and name mismatch. 1.0.2 keeps the
+  certificate store open for the connection's life instead of closing it
+  straight away, and logs how the sent certificates link up.
 
 ## CeTls itself
 

@@ -40,8 +40,8 @@
 #include <wolfssl/error-ssl.h>
 #include <wolfssl/wolfcrypt/error-crypt.h>
 
-#define CETLS_VERSION 0x00010001          /* 1.0.1 */
-#define CETLS_VERSION_TEXT "1.0.1"
+#define CETLS_VERSION 0x00010002          /* 1.0.2 */
+#define CETLS_VERSION_TEXT "1.0.2"
 
 #define CRED_MAGIC 0x43544c43             /* 'CTLC' */
 #define CTX_MAGIC  0x43544c58             /* 'CTLX' */
@@ -77,7 +77,7 @@
 static const char PACKAGE_A[] = "Microsoft Unified Security Protocol Provider";
 static const WCHAR PACKAGE_W[] = L"Microsoft Unified Security Protocol Provider";
 static const char COMMENT_A[] = "CeTls " CETLS_VERSION_TEXT " (wolfSSL)";
-static const WCHAR COMMENT_W[] = L"CeTls " L"1.0.1" L" (wolfSSL)";
+static const WCHAR COMMENT_W[] = L"CeTls " L"1.0.2" L" (wolfSSL)";
 
 /* RSA-authenticated suites only (see user_settings.h), strongest first; static
  * RSA and CBC last, for old servers. */
@@ -106,6 +106,8 @@ typedef struct {
     DWORD outLen, outCap;
     BYTE* plain;              /* MAX_PLAIN scratch for DecryptMessage */
     int chainLogged;
+    HCERTSTORE store;         /* the server's chain, kept open for the connection's life */
+    PCCERT_CONTEXT leaf;
     DWORD started;            /* GetTickCount at the first call */
 } Ctx;
 
@@ -250,6 +252,8 @@ static Ctx* get_ctx(PCtxtHandle h)
 static void free_ctx(Ctx* c)
 {
     if (c == NULL) return;
+    if (c->leaf) CertFreeCertificateContext(c->leaf);
+    if (c->store) CertCloseStore(c->store, 0);
     if (c->ssl) wolfSSL_free(c->ssl);
     free(c->out);
     free(c->plain);
@@ -339,6 +343,17 @@ static SECURITY_STATUS map_error(int err)
     case FATAL_ERROR: return SEC_E_ILLEGAL_MESSAGE;     /* the server sent a fatal alert */
     default: return SEC_E_ILLEGAL_MESSAGE;
     }
+}
+
+static const char* a8w(const WCHAR* w)
+{
+    static char b[2][160];
+    static int k = 0;
+    char* o = b[k];
+    k ^= 1;
+    WideCharToMultiByte(CP_ACP, 0, w, -1, o, sizeof(b[0]), NULL, NULL);
+    o[sizeof(b[0]) - 1] = 0;
+    return o;
 }
 
 static const char* err_text(int err)
@@ -829,9 +844,7 @@ static void conn_info(Ctx* c, ConnInfo* ci)
 }
 
 #ifndef CETLS_HOST_TEST
-/* Once per connection: what the server sent, and what crypt32 makes of it - the
- * same chain building WinINet's own check does. */
-static void log_chain(Ctx* c, PCCERT_CONTEXT leaf, int count)
+static void chain_verdict(Ctx* c, const char* label, PCCERT_CONTEXT leaf)
 {
     static const struct { DWORD bit; const char* name; } BITS[] = {
         { 0x00000001, "not time valid" }, { 0x00000004, "revoked" }, { 0x00000008, "signature not valid" },
@@ -840,41 +853,72 @@ static void log_chain(Ctx* c, PCCERT_CONTEXT leaf, int count)
         { 0x01000000, "offline revocation" }, { 0, NULL } };
     CERT_CHAIN_PARA para;
     PCCERT_CHAIN_CONTEXT chain = NULL;
-    PCCERT_CONTEXT x = NULL;
-    char names[300];
-    int i, n = 0;
-    names[0] = 0;
-    while ((x = CertEnumCertificatesInStore(leaf->hCertStore, x)) != NULL) {
-        WCHAR w[80];
-        char a[80];
-        w[0] = 0;
-        CertGetNameString(x, CERT_NAME_SIMPLE_DISPLAY_TYPE, 0, NULL, w, 80);
-        WideCharToMultiByte(CP_ACP, 0, w, -1, a, sizeof(a), NULL, NULL);
-        a[sizeof(a) - 1] = 0;
-        n += _snprintf(names + n, sizeof(names) - n - 1, "%s%s", n ? " | " : "", a);
-        if (n >= (int)sizeof(names) - 2) break;
-    }
-    names[sizeof(names) - 1] = 0;
-    logline("%s: the server sent %d certificate(s): %s", c->host, count, names);
+    char why[200];
+    WCHAR top[120];
+    DWORD e;
+    int i, k = 0;
     memset(&para, 0, sizeof(para));
     para.cbSize = sizeof(para);
     if (!CertGetCertificateChain(NULL, leaf, NULL, leaf->hCertStore, &para, 0, NULL, &chain)) {
-        logline("%s: CertGetCertificateChain failed (0x%08lx)", c->host, GetLastError());
+        logline("%s:   chain (%s): CertGetCertificateChain failed (0x%08lx)", c->host, label, GetLastError());
         return;
     }
-    {
-        char why[300];
-        DWORD e = chain->TrustStatus.dwErrorStatus;
-        int k = 0;
-        why[0] = 0;
-        for (i = 0; BITS[i].name; i++)
-            if (e & BITS[i].bit) k += _snprintf(why + k, sizeof(why) - k - 1, "%s%s", k ? ", " : "", BITS[i].name);
-        why[sizeof(why) - 1] = 0;
-        logline("%s: crypt32's chain: error 0x%08lx%s%s%s, info 0x%08lx, %lu element(s)", c->host, e,
-                e ? " (" : " (trusted", why, ")", chain->TrustStatus.dwInfoStatus,
-                chain->cChain ? chain->rgpChain[0]->cElement : 0);
+    e = chain->TrustStatus.dwErrorStatus;
+    why[0] = 0;
+    for (i = 0; BITS[i].name; i++)
+        if (e & BITS[i].bit) k += _snprintf(why + k, sizeof(why) - k - 1, "%s%s", k ? ", " : "", BITS[i].name);
+    why[sizeof(why) - 1] = 0;
+    top[0] = 0;
+    if (chain->cChain && chain->rgpChain[0]->cElement) {
+        PCERT_SIMPLE_CHAIN sc = chain->rgpChain[0];
+        PCCERT_CONTEXT last = sc->rgpElement[sc->cElement - 1]->pCertContext;
+        CertNameToStr(X509_ASN_ENCODING, &last->pCertInfo->Subject, CERT_SIMPLE_NAME_STR, top, 120);
     }
+    logline("%s:   chain (%s): %lu element(s), top \"%s\", error 0x%08lx (%s)", c->host, label,
+            chain->cChain ? chain->rgpChain[0]->cElement : 0, a8w(top), e, k ? why : "trusted");
     CertFreeCertificateChain(chain);
+}
+
+/* Once per connection: what the server sent, how the certificates link up, and
+ * what crypt32 makes of the chain - the chain building WinINet's own check does.
+ * The second verdict uses a copy whose store was closed straight away (what
+ * 1.0.0/1.0.1 did), to show whether that loses the intermediates on CE. */
+static void log_chain(Ctx* c, WOLFSSL_X509_CHAIN* sent, int count)
+{
+    PCCERT_CONTEXT x = NULL, certs[8];
+    int i, j, n = 0;
+    while ((x = CertEnumCertificatesInStore(c->store, x)) != NULL && n < 8)
+        certs[n++] = CertDuplicateCertificateContext(x);
+    if (x) CertFreeCertificateContext(x);
+    logline("%s: the server sent %d certificate(s); the store holds %d", c->host, count, n);
+    for (i = 0; i < n; i++) {
+        WCHAR subj[120];
+        int issuerSent = 0;
+        subj[0] = 0;
+        CertNameToStr(X509_ASN_ENCODING, &certs[i]->pCertInfo->Subject, CERT_SIMPLE_NAME_STR, subj, 120);
+        for (j = 0; j < n; j++)
+            if (j != i && CertCompareCertificateName(X509_ASN_ENCODING, &certs[i]->pCertInfo->Issuer, &certs[j]->pCertInfo->Subject))
+                issuerSent = j + 1;
+        logline("%s:   [%d] %lu bytes, \"%s\", issuer %s", c->host, i + 1, certs[i]->cbCertEncoded, a8w(subj),
+                issuerSent ? "is one of the others" : "not sent (must be in the device's stores)");
+    }
+    for (i = 0; i < n; i++) CertFreeCertificateContext(certs[i]);
+    chain_verdict(c, "store kept open", c->leaf);
+    {
+        HCERTSTORE st = CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0, 0, NULL);
+        PCCERT_CONTEXT leaf2 = NULL;
+        if (st) {
+            for (i = 0; i < count; i++) {
+                const BYTE* der = wolfSSL_get_chain_cert(sent, i);
+                int len = wolfSSL_get_chain_length(sent, i);
+                if (der && len > 0)
+                    CertAddEncodedCertificateToStore(st, X509_ASN_ENCODING, der, (DWORD)len, CERT_STORE_ADD_ALWAYS,
+                                                     i == 0 ? &leaf2 : NULL);
+            }
+            CertCloseStore(st, 0);
+            if (leaf2) { chain_verdict(c, "store closed early", leaf2); CertFreeCertificateContext(leaf2); }
+        }
+    }
 }
 #endif
 
@@ -885,10 +929,12 @@ static SECURITY_STATUS remote_cert(Ctx* c, PCCERT_CONTEXT* out)
     int i, count;
     PCCERT_CONTEXT leaf = NULL;
     *out = NULL;
+    if (c->leaf) { *out = CertDuplicateCertificateContext(c->leaf); return SEC_E_OK; }
     count = chain ? wolfSSL_get_chain_count(chain) : 0;
     if (count <= 0) return SEC_E_NO_CREDENTIALS;
     /* A memory store with the whole chain, so the caller's chain building finds
-     * the intermediates (as with the ROM SChannel). The leaf keeps it alive. */
+     * the intermediates. It stays open until the connection is deleted: on CE,
+     * closing it early may lose everything but the leaf. */
     st = CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0, 0, NULL);
     if (st == NULL) return SEC_E_INSUFFICIENT_MEMORY;
     for (i = 0; i < count; i++) {
@@ -899,12 +945,13 @@ static SECURITY_STATUS remote_cert(Ctx* c, PCCERT_CONTEXT* out)
                                               i == 0 ? &leaf : NULL))
             logline("%s: crypt32 couldn't read certificate %d of %d (0x%08lx)", c->host, i + 1, count, GetLastError());
     }
-    CertCloseStore(st, 0);
-    if (leaf == NULL) return SEC_E_INTERNAL_ERROR;
+    if (leaf == NULL) { CertCloseStore(st, 0); return SEC_E_INTERNAL_ERROR; }
+    c->store = st;
+    c->leaf = leaf;
 #ifndef CETLS_HOST_TEST
-    if (!c->chainLogged) { c->chainLogged = 1; log_chain(c, leaf, count); }
+    if (!c->chainLogged) { c->chainLogged = 1; log_chain(c, chain, count); }
 #endif
-    *out = leaf;
+    *out = CertDuplicateCertificateContext(leaf);
     return SEC_E_OK;
 }
 

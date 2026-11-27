@@ -156,5 +156,9 @@ static inline BOOL CertAddEncodedCertificateToStore(HCERTSTORE st, DWORD enc, co
     }
     return TRUE;
 }
-static inline BOOL CertCloseStore(HCERTSTORE st, DWORD f) { (void)st; (void)f; return TRUE; }   /* the leaf keeps it */
+static inline BOOL CertCloseStore(HCERTSTORE st, DWORD f) { (void)f; free(st); return TRUE; }
+static inline PCCERT_CONTEXT CertDuplicateCertificateContext(PCCERT_CONTEXT c)
+{ CERT_CONTEXT* d = (CERT_CONTEXT*)malloc(sizeof(*d)); *d = *c; d->pbCertEncoded = (BYTE*)malloc(c->cbCertEncoded);
+  memcpy(d->pbCertEncoded, c->pbCertEncoded, c->cbCertEncoded); return d; }
+static inline BOOL CertFreeCertificateContext(PCCERT_CONTEXT c) { if (c) { free(c->pbCertEncoded); free((void*)c); } return TRUE; }
 #endif
