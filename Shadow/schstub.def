@@ -1,0 +1,22 @@
+LIBRARY schannel
+EXPORTS
+    InitSecurityInterfaceW
+    InitSecurityInterfaceA
+    AcquireCredentialsHandleW
+    InitializeSecurityContextW
+    AcceptSecurityContext
+    SealMessage
+    UnsealMessage
+    QueryContextAttributesW
+    DeleteSecurityContext
+    FreeCredentialsHandle
+    FreeContextBuffer
+    ApplyControlToken
+    EnumerateSecurityPackagesW
+    QuerySecurityPackageInfoW
+    QueryCredentialsAttributesW
+    SslCrackCertificate=Stub_SslCrackCertificate
+    SslFreeCertificate=Stub_SslFreeCertificate
+    SslGetMaximumKeySize=Stub_SslGetMaximumKeySize
+    SslGetDefaultIssuers=Stub_SslGetDefaultIssuers
+    SchStubMarker

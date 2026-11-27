@@ -7,6 +7,10 @@ Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "CeTlsSpyDll", "Spy\CeTlsSpy
 EndProject
 Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "CeTlsSpy", "Spy\CeTlsSpy.vcproj", "{6C5FC1CF-C653-4F89-9583-2AFD2D7ABE50}"
 EndProject
+Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "schstub", "Shadow\schstub.vcproj", "{0D9496F7-C656-4BCE-B506-09DE0149DAA6}"
+EndProject
+Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "SchShadow", "Shadow\SchShadow.vcproj", "{8FA87F5B-EEB3-47D0-ABC0-A1B5F540CAC3}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|Windows Mobile 6 Professional SDK (ARMV4I) = Debug|Windows Mobile 6 Professional SDK (ARMV4I)
@@ -25,6 +29,14 @@ Global
 		{6C5FC1CF-C653-4F89-9583-2AFD2D7ABE50}.Debug|Windows Mobile 6 Professional SDK (ARMV4I).Build.0 = Debug|Windows Mobile 6 Professional SDK (ARMV4I)
 		{6C5FC1CF-C653-4F89-9583-2AFD2D7ABE50}.Release|Windows Mobile 6 Professional SDK (ARMV4I).ActiveCfg = Release|Windows Mobile 6 Professional SDK (ARMV4I)
 		{6C5FC1CF-C653-4F89-9583-2AFD2D7ABE50}.Release|Windows Mobile 6 Professional SDK (ARMV4I).Build.0 = Release|Windows Mobile 6 Professional SDK (ARMV4I)
+		{0D9496F7-C656-4BCE-B506-09DE0149DAA6}.Debug|Windows Mobile 6 Professional SDK (ARMV4I).ActiveCfg = Debug|Windows Mobile 6 Professional SDK (ARMV4I)
+		{0D9496F7-C656-4BCE-B506-09DE0149DAA6}.Debug|Windows Mobile 6 Professional SDK (ARMV4I).Build.0 = Debug|Windows Mobile 6 Professional SDK (ARMV4I)
+		{0D9496F7-C656-4BCE-B506-09DE0149DAA6}.Release|Windows Mobile 6 Professional SDK (ARMV4I).ActiveCfg = Release|Windows Mobile 6 Professional SDK (ARMV4I)
+		{0D9496F7-C656-4BCE-B506-09DE0149DAA6}.Release|Windows Mobile 6 Professional SDK (ARMV4I).Build.0 = Release|Windows Mobile 6 Professional SDK (ARMV4I)
+		{8FA87F5B-EEB3-47D0-ABC0-A1B5F540CAC3}.Debug|Windows Mobile 6 Professional SDK (ARMV4I).ActiveCfg = Debug|Windows Mobile 6 Professional SDK (ARMV4I)
+		{8FA87F5B-EEB3-47D0-ABC0-A1B5F540CAC3}.Debug|Windows Mobile 6 Professional SDK (ARMV4I).Build.0 = Debug|Windows Mobile 6 Professional SDK (ARMV4I)
+		{8FA87F5B-EEB3-47D0-ABC0-A1B5F540CAC3}.Release|Windows Mobile 6 Professional SDK (ARMV4I).ActiveCfg = Release|Windows Mobile 6 Professional SDK (ARMV4I)
+		{8FA87F5B-EEB3-47D0-ABC0-A1B5F540CAC3}.Release|Windows Mobile 6 Professional SDK (ARMV4I).Build.0 = Release|Windows Mobile 6 Professional SDK (ARMV4I)
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE

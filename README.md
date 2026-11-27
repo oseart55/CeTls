@@ -12,31 +12,51 @@ already uses.
    security-provider registry keys, the TLS DLLs (in ROM or not), the SSPI
    packages, what schannel exports, which processes load it, the certificate
    store, and WinINet against TLS 1.0 / 1.1 / 1.2-only servers. Read-only.
-2. **Spy (now).** `CeTlsSpy` stands in for the device's secure-sockets layer
-   (`ssllsp.dll`), forwards every call to it unchanged, and logs what programs
-   ask for: socket options, the `SO_SSL_*` control codes, and every
-   certificate chain WinINet's check hook is given, with its verdict. Data
-   sizes only, never contents.
-3. **TLS layer.** The same secure-sockets interface backed by wolfSSL
-   (TLS 1.2 / 1.3), plus a modern root store, tested with IE and existing apps.
+2. **Spy (done).** `CeTlsSpy` stood in for the secure-sockets layer
+   (`ssllsp.dll`). It showed that WinINet doesn't use that layer at all (see
+   below), so it is kept only for apps that use `SO_SECURE` sockets.
+3. **Shadow test (now).** `SchShadow` puts a logging stand-in for
+   `schannel.dll` in `\Windows` for about a minute, to learn two things:
+   whether a RAM file can stand in for the ROM module, and exactly which SSPI
+   calls WinINet makes. Then it puts the original back.
+4. **TLS layer.** A `schannel.dll` replacement backed by wolfSSL (TLS 1.2 /
+   1.3), plus a modern root store, tested with IE and existing apps.
 
 ## What we know so far (MC55A, Windows Embedded Handheld 6.5)
 
 - **Providers are chosen by the registry.** `HKLM\Comm\SecurityProviders`
   `Providers = "schannel.dll, ntlmssp.dll, ..."` lists the DLLs `secur32` loads.
   A new provider can be registered there; no ROM files need replacing.
-- **WinINet does TLS through Winsock, not SSPI.** WinINet loads `ssllsp.dll`, a
-  Winsock layered service provider for "secure sockets", and `ssllsp` loads
-  `schannel.dll` directly (not through `secur32`). So the `Providers` list
-  doesn't affect WinINet. `ssllsp` itself is chosen by the registry:
-  `HKLM\Comm\WS2\LSP\SSL`, `Dll = "ssllsp.dll"`. That's where CeTls plugs in.
-  The interface is documented in the SDK's `sslsock.h`.
+- **WinINet and IE load `schannel.dll` directly**, not through `secur32` or
+  the secure-sockets layer. With `HKLM\Comm\WS2\LSP\SSL` pointed away from
+  `ssllsp.dll`, HTTPS in WinINet still worked and only `SO_SECURE` sockets
+  failed (error 10042). So `schannel.dll` itself is where CeTls has to plug in.
+- **All the TLS DLLs are ROM (XIP) modules**, and the device's security
+  policy allows unsigned code.
 - **The root store is out of date.** 30 roots, 14 expired, none signed with
   SHA-256, so modern certificates can't be verified even over TLS 1.0.
 - **Trust, not the handshake, fails on TLS 1.0 servers:** with certificate
   checks off, a TLS 1.0-only server works.
 - **The built-in TLS** offers only RSA key exchange with AES-CBC, RC4, DES,
   3DES and export ciphers (no ECDHE). Servers that require TLS 1.1+ fail.
+
+## Running the shadow test
+
+Install **SchShadow** from App Store (or copy `SchShadow.exe` and
+`schstub.dll` into one folder). Then:
+
+1. Soft-reset the device, connect to Wi-Fi, and don't open Internet Explorer.
+   (Windows CE shares a loaded DLL between programs, so if anything has
+   already loaded the ROM `schannel.dll`, the test can't see the stand-in.)
+2. Run SchShadow and tap OK. It takes up to two minutes; HTTPS in IE and
+   WinINet apps fails while it runs. App Store has its own TLS and is not
+   affected.
+3. When it says the original is back, send `SchShadow.log` (next to the exe).
+
+If it ever reports that the stand-in is still in place, delete
+`\Windows\schannel.dll` in File Explorer (the ROM copy can't be deleted, so
+only the stand-in goes), or do a clean boot. Running SchShadow again also
+cleans up first.
 
 ## Using the spy
 
