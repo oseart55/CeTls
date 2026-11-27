@@ -107,6 +107,7 @@ typedef const CERT_CONTEXT* PCCERT_CONTEXT;
 #define ERROR_SUCCESS 0
 #define ERROR_NOT_SUPPORTED 50
 #define REG_SZ 1
+#define REG_DWORD 4
 
 typedef pthread_mutex_t CRITICAL_SECTION;
 static inline void InitializeCriticalSection(CRITICAL_SECTION* c) { pthread_mutex_init(c, NULL); }

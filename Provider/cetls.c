@@ -40,8 +40,8 @@
 #include <wolfssl/error-ssl.h>
 #include <wolfssl/wolfcrypt/error-crypt.h>
 
-#define CETLS_VERSION 0x00010006          /* 1.0.6 */
-#define CETLS_VERSION_TEXT "1.0.6"
+#define CETLS_VERSION 0x00010007          /* 1.0.7 */
+#define CETLS_VERSION_TEXT "1.0.7"
 
 #define CRED_MAGIC 0x43544c43             /* 'CTLC' */
 #define CTX_MAGIC  0x43544c58             /* 'CTLX' */
@@ -77,7 +77,7 @@
 static const char PACKAGE_A[] = "Microsoft Unified Security Protocol Provider";
 static const WCHAR PACKAGE_W[] = L"Microsoft Unified Security Protocol Provider";
 static const char COMMENT_A[] = "CeTls " CETLS_VERSION_TEXT " (wolfSSL)";
-static const WCHAR COMMENT_W[] = L"CeTls " L"1.0.6" L" (wolfSSL)";
+static const WCHAR COMMENT_W[] = L"CeTls " L"1.0.7" L" (wolfSSL)";
 
 /* RSA-authenticated suites only (see user_settings.h), strongest first; static
  * RSA and CBC last, for old servers. */
@@ -172,6 +172,26 @@ static void read_settings(void)
         g_log[MAX_PATH - 1] = 0;
         RegCloseKey(k);
     }
+}
+
+/* Trace: 1 the first time entry point `id` is called in this process. */
+static char g_seen[64];
+static int first(int id)
+{
+    if (id < 0 || id >= (int)sizeof(g_seen) || g_seen[id]) return 0;
+    g_seen[id] = 1;
+    return 1;
+}
+
+static DWORD reg_dword(const WCHAR* name)
+{
+    HKEY k;
+    DWORD v = 0, type, len = sizeof(v);
+    if (RegOpenKeyEx(HKEY_LOCAL_MACHINE, L"Software\\CeTls", 0, 0, &k) == ERROR_SUCCESS) {
+        if (RegQueryValueEx(k, name, NULL, &type, (BYTE*)&v, &len) != ERROR_SUCCESS || type != REG_DWORD) v = 0;
+        RegCloseKey(k);
+    }
+    return v;
 }
 
 /* ---- wolfSSL setup ---------------------------------------------------------- */
@@ -392,6 +412,7 @@ static void* make_pkg(int wide)
 
 SECURITY_STATUS SEC_ENTRY P_EnumerateSecurityPackagesA(unsigned long* count, void** pkgs)
 {
+    if (first(1)) logline("call: EnumerateSecurityPackagesA");
     if (count) *count = 1;
     if (pkgs) *pkgs = make_pkg(0);
     return SEC_E_OK;
@@ -399,6 +420,7 @@ SECURITY_STATUS SEC_ENTRY P_EnumerateSecurityPackagesA(unsigned long* count, voi
 
 SECURITY_STATUS SEC_ENTRY P_EnumerateSecurityPackagesW(unsigned long* count, void** pkgs)
 {
+    if (first(2)) logline("call: EnumerateSecurityPackagesW");
     if (count) *count = 1;
     if (pkgs) *pkgs = make_pkg(1);
     return SEC_E_OK;
@@ -406,6 +428,7 @@ SECURITY_STATUS SEC_ENTRY P_EnumerateSecurityPackagesW(unsigned long* count, voi
 
 SECURITY_STATUS SEC_ENTRY P_QuerySecurityPackageInfoA(char* name, void** pkg)
 {
+    if (first(3)) logline("call: QuerySecurityPackageInfoA(%s)", name ? name : "(null)");
     (void)name;
     if (pkg) *pkg = make_pkg(0);
     return SEC_E_OK;
@@ -413,6 +436,7 @@ SECURITY_STATUS SEC_ENTRY P_QuerySecurityPackageInfoA(char* name, void** pkg)
 
 SECURITY_STATUS SEC_ENTRY P_QuerySecurityPackageInfoW(WCHAR* name, void** pkg)
 {
+    if (first(4)) logline("call: QuerySecurityPackageInfoW");
     (void)name;
     if (pkg) *pkg = make_pkg(1);
     return SEC_E_OK;
@@ -420,6 +444,7 @@ SECURITY_STATUS SEC_ENTRY P_QuerySecurityPackageInfoW(WCHAR* name, void** pkg)
 
 SECURITY_STATUS SEC_ENTRY P_FreeContextBuffer(void* p)
 {
+    if (first(5)) logline("call: FreeContextBuffer");
     if (p) LocalFree(p);
     return SEC_E_OK;
 }
@@ -453,6 +478,9 @@ SECURITY_STATUS SEC_ENTRY P_AcquireCredentialsHandleA(char* principal, char* pac
                                                        void* authData, void* getKey, void* getKeyArg,
                                                        PCredHandle cred, PTimeStamp expiry)
 {
+    if (first(6)) logline("call: AcquireCredentialsHandleA(%s, use 0x%lx, protocols 0x%lx, flags 0x%lx)", package ? package : "(null)",
+                          use, authData ? ((SCHANNEL_CRED*)authData)->grbitEnabledProtocols : 0,
+                          authData ? ((SCHANNEL_CRED*)authData)->dwFlags : 0);
     (void)principal; (void)package; (void)logonId; (void)getKey; (void)getKeyArg;
     return acquire(use, authData, cred, expiry);
 }
@@ -461,6 +489,7 @@ SECURITY_STATUS SEC_ENTRY P_AcquireCredentialsHandleW(WCHAR* principal, WCHAR* p
                                                        void* authData, void* getKey, void* getKeyArg,
                                                        PCredHandle cred, PTimeStamp expiry)
 {
+    if (first(7)) logline("call: AcquireCredentialsHandleW(use 0x%lx)", use);
     (void)principal; (void)package; (void)logonId; (void)getKey; (void)getKeyArg;
     return acquire(use, authData, cred, expiry);
 }
@@ -468,6 +497,7 @@ SECURITY_STATUS SEC_ENTRY P_AcquireCredentialsHandleW(WCHAR* principal, WCHAR* p
 SECURITY_STATUS SEC_ENTRY P_FreeCredentialsHandle(PCredHandle h)
 {
     Cred* c = get_cred(h);
+    if (first(8)) logline("call: FreeCredentialsHandle");
     if (c == NULL) return SEC_E_INVALID_HANDLE;
     c->magic = 0;
     free(c);
@@ -497,11 +527,13 @@ static SECURITY_STATUS query_cred(PCredHandle h, unsigned long attr, void* buf)
 
 SECURITY_STATUS SEC_ENTRY P_QueryCredentialsAttributesA(PCredHandle h, unsigned long attr, void* buf)
 {
+    if (first(9)) logline("call: QueryCredentialsAttributesA(0x%lx)", attr);
     return query_cred(h, attr, buf);
 }
 
 SECURITY_STATUS SEC_ENTRY P_QueryCredentialsAttributesW(PCredHandle h, unsigned long attr, void* buf)
 {
+    if (first(10)) logline("call: QueryCredentialsAttributesW(0x%lx)", attr);
     return query_cred(h, attr, buf);
 }
 
@@ -528,7 +560,7 @@ static SECURITY_STATUS shutdown_token(Ctx* c, PSecBufferDesc out, unsigned long 
     s = give_token(c, out, req);
     c->sentClose = 1;
     c->closed = 1;
-    if (attrs) *attrs = ISC_RET_CONFIDENTIALITY | ISC_RET_REPLAY_DETECT | ISC_RET_SEQUENCE_DETECT | ISC_RET_STREAM |
+    if (attrs) *attrs = ISC_RET_CONFIDENTIALITY | ISC_RET_REPLAY_DETECT | ISC_RET_SEQUENCE_DETECT |
                         ((req & ISC_REQ_ALLOCATE_MEMORY) ? ISC_RET_ALLOCATED_MEMORY : 0);
     return s;
 }
@@ -561,6 +593,10 @@ static SECURITY_STATUS isc(PCredHandle cred, PCtxtHandle ctx, const char* target
         if (c->ssl == NULL) { logline("wolfSSL_new failed"); free_ctx(c); return SEC_E_INSUFFICIENT_MEMORY; }
         wolfSSL_SetIOReadCtx(c->ssl, c);
         wolfSSL_SetIOWriteCtx(c->ssl, c);
+        if (reg_dword(L"ForceTls10")) {                 /* diagnostics only: CeTls.exe's test sets it briefly */
+            wolfSSL_SetVersion(c->ssl, WOLFSSL_TLSV1);
+            logline("%s: TLS 1.0 forced (HKLM\\Software\\CeTls ForceTls10)", target ? target : "?");
+        }
         if (target && target[0]) {
             strncpy(c->host, target, sizeof(c->host) - 1);
             if (!is_ip_literal(c->host))
@@ -608,7 +644,7 @@ static SECURITY_STATUS isc(PCredHandle cred, PCtxtHandle ctx, const char* target
         s = give_token(c, out, req);
         if (s != SEC_E_OK) return s;
         set_extra(in, extra);
-        if (attrs) *attrs = ISC_RET_CONFIDENTIALITY | ISC_RET_REPLAY_DETECT | ISC_RET_SEQUENCE_DETECT | ISC_RET_STREAM |
+        if (attrs) *attrs = ISC_RET_CONFIDENTIALITY | ISC_RET_REPLAY_DETECT | ISC_RET_SEQUENCE_DETECT |
                             ((req & ISC_REQ_ALLOCATE_MEMORY) ? ISC_RET_ALLOCATED_MEMORY : 0);
         if (ret == WOLFSSL_SUCCESS) {
             c->open = 1;
@@ -631,8 +667,16 @@ SECURITY_STATUS SEC_ENTRY P_InitializeSecurityContextA(PCredHandle cred, PCtxtHa
                                                         unsigned long r2, PCtxtHandle newCtx, PSecBufferDesc out,
                                                         unsigned long* attrs, PTimeStamp expiry)
 {
+    SECURITY_STATUS s;
     (void)r1; (void)rep; (void)r2;
-    return isc(cred, ctx, target, req, in, newCtx, out, attrs, expiry);
+    s = isc(cred, ctx, target, req, in, newCtx, out, attrs, expiry);
+    if (first(11) || (s != SEC_E_OK && s != SEC_I_CONTINUE_NEEDED && s != SEC_E_INCOMPLETE_MESSAGE))
+        logline("call: InitializeSecurityContextA(%s, context %s, requests 0x%lx) -> 0x%08lx, attributes 0x%lx",
+                target ? target : "(null)", ctx ? "given" : "new", req, (unsigned long)s, attrs ? *attrs : 0);
+    if (s == SEC_E_OK && ctx && first(13))
+        logline("call: InitializeSecurityContextA finished a handshake -> attributes 0x%lx, extra %s", attrs ? *attrs : 0,
+                in && in->cBuffers > 1 && (in->pBuffers[1].BufferType & ~SECBUFFER_ATTRMASK) == SECBUFFER_EXTRA ? "yes" : "no");
+    return s;
 }
 
 SECURITY_STATUS SEC_ENTRY P_InitializeSecurityContextW(PCredHandle cred, PCtxtHandle ctx, WCHAR* target, unsigned long req,
@@ -642,6 +686,7 @@ SECURITY_STATUS SEC_ENTRY P_InitializeSecurityContextW(PCredHandle cred, PCtxtHa
 {
     char t[256];
     (void)r1; (void)rep; (void)r2;
+    if (first(12)) logline("call: InitializeSecurityContextW");
     t[0] = 0;
     if (target) WideCharToMultiByte(CP_ACP, 0, target, -1, t, sizeof(t), NULL, NULL);
     t[sizeof(t) - 1] = 0;
@@ -653,7 +698,7 @@ SECURITY_STATUS SEC_ENTRY P_AcceptSecurityContext(PCredHandle a, PCtxtHandle b, 
                                                    PTimeStamp i)
 {
     (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)g; (void)h; (void)i;
-    logline("AcceptSecurityContext: server side isn't supported");
+    if (first(14)) logline("call: AcceptSecurityContext (server side isn't supported)");
     return SEC_E_UNSUPPORTED_FUNCTION;
 }
 
@@ -661,6 +706,7 @@ SECURITY_STATUS SEC_ENTRY P_ApplyControlToken(PCtxtHandle h, PSecBufferDesc in)
 {
     Ctx* c = get_ctx(h);
     PSecBuffer tok = find_buf(in, SECBUFFER_TOKEN);
+    if (first(15)) logline("call: ApplyControlToken");
     if (c == NULL) return SEC_E_INVALID_HANDLE;
     if (tok && tok->cbBuffer >= sizeof(DWORD) && *(DWORD*)tok->pvBuffer == SCHANNEL_SHUTDOWN) {
         c->shutdown = 1;
@@ -672,6 +718,7 @@ SECURITY_STATUS SEC_ENTRY P_ApplyControlToken(PCtxtHandle h, PSecBufferDesc in)
 SECURITY_STATUS SEC_ENTRY P_DeleteSecurityContext(PCtxtHandle h)
 {
     Ctx* c = get_ctx(h);
+    if (first(16)) logline("call: DeleteSecurityContext");
     if (c == NULL) return SEC_E_INVALID_HANDLE;
     free_ctx(c);
     h->dwLower = h->dwUpper = 0;
@@ -680,18 +727,21 @@ SECURITY_STATUS SEC_ENTRY P_DeleteSecurityContext(PCtxtHandle h)
 
 SECURITY_STATUS SEC_ENTRY P_CompleteAuthToken(PCtxtHandle h, PSecBufferDesc d)
 {
+    if (first(17)) logline("call: CompleteAuthToken");
     (void)h; (void)d;
     return SEC_E_UNSUPPORTED_FUNCTION;
 }
 
 SECURITY_STATUS SEC_ENTRY P_NoContextOp(PCtxtHandle h)
 {
+    if (first(18)) logline("call: Impersonate/RevertSecurityContext");
     (void)h;
     return SEC_E_UNSUPPORTED_FUNCTION;
 }
 
 SECURITY_STATUS SEC_ENTRY P_QuerySecurityContextToken(PCtxtHandle h, void** token)
 {
+    if (first(19)) logline("call: QuerySecurityContextToken");
     (void)h;
     if (token) *token = NULL;
     return SEC_E_UNSUPPORTED_FUNCTION;
@@ -1166,12 +1216,14 @@ SECURITY_STATUS SEC_ENTRY P_QueryContextAttributesW(PCtxtHandle h, unsigned long
 
 SECURITY_STATUS SEC_ENTRY P_MakeSignature(PCtxtHandle h, unsigned long q, PSecBufferDesc d, unsigned long s)
 {
+    if (first(22)) logline("call: MakeSignature");
     (void)h; (void)q; (void)d; (void)s;
     return SEC_E_UNSUPPORTED_FUNCTION;
 }
 
 SECURITY_STATUS SEC_ENTRY P_VerifySignature(PCtxtHandle h, PSecBufferDesc d, unsigned long s, unsigned long* q)
 {
+    if (first(23)) logline("call: VerifySignature");
     (void)h; (void)d; (void)s; (void)q;
     return SEC_E_UNSUPPORTED_FUNCTION;
 }
@@ -1211,8 +1263,8 @@ static void fill(Table* t, int wide)
     f[25] = (void*)P_DecryptMessage;
 }
 
-void* SEC_ENTRY P_InitSecurityInterfaceA(void) { return &g_tableA; }
-void* SEC_ENTRY P_InitSecurityInterfaceW(void) { return &g_tableW; }
+void* SEC_ENTRY P_InitSecurityInterfaceA(void) { if (first(24)) logline("call: InitSecurityInterfaceA"); return &g_tableA; }
+void* SEC_ENTRY P_InitSecurityInterfaceW(void) { if (first(25)) logline("call: InitSecurityInterfaceW"); return &g_tableW; }
 
 /* ---- SChannel's own certificate helpers ----------------------------------------- */
 
@@ -1325,6 +1377,7 @@ BOOL WINAPI P_SslCrackCertificate(BYTE* pb, DWORD cb, DWORD flags, X509Certifica
 
 void WINAPI P_SslFreeCertificate(X509Certificate* x)
 {
+    if (first(26)) logline("call: SslFreeCertificate");
     if (x == NULL) return;
     if (x->pszIssuer) LocalFree(x->pszIssuer);
     if (x->pszSubject) LocalFree(x->pszSubject);
@@ -1338,12 +1391,12 @@ DWORD WINAPI P_Ordinal26(void) { logline("ROM ordinal 26 called (unknown; return
 DWORD WINAPI P_Ordinal28(void) { logline("ROM ordinal 28 called (unknown; returned 0)"); return 0; }
 DWORD WINAPI P_Ordinal34(void) { logline("ROM ordinal 34 called (unknown; returned 0)"); return 0; }
 DWORD WINAPI P_Ordinal35(void) { logline("ROM ordinal 35 called (unknown; returned 0)"); return 0; }
-DWORD WINAPI P_SslGetMaximumKeySize(DWORD a) { (void)a; return 256; }
-BOOL WINAPI P_SslGetDefaultIssuers(void* a, DWORD* b) { (void)a; if (b) *b = 0; return FALSE; }
-BOOL WINAPI P_SslEmptyCache(void) { return TRUE; }
+DWORD WINAPI P_SslGetMaximumKeySize(DWORD a) { (void)a; if (first(27)) logline("call: SslGetMaximumKeySize"); return 256; }
+BOOL WINAPI P_SslGetDefaultIssuers(void* a, DWORD* b) { (void)a; if (first(28)) logline("call: SslGetDefaultIssuers"); if (b) *b = 0; return FALSE; }
+BOOL WINAPI P_SslEmptyCache(void) { if (first(29)) logline("call: SslEmptyCache"); return TRUE; }
 
 /* Lets the installer tell this DLL from the ROM SChannel, and which version it is. */
-DWORD WINAPI CeTlsVersion(void) { return CETLS_VERSION; }
+DWORD WINAPI CeTlsVersion(void) { if (first(30)) logline("call: CeTlsVersion"); return CETLS_VERSION; }
 
 BOOL WINAPI DllMain(HANDLE inst, DWORD reason, LPVOID reserved)
 {

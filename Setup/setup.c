@@ -27,7 +27,7 @@
 #include <stdio.h>
 #include <string.h>
 
-#define VERSION "1.0.6"
+#define VERSION "1.0.7"
 #define TITLE L"CeTls"
 #define TARGET L"\\Windows\\schannel.dll"
 #define CLEANUP_EXE L"\\Windows\\CeTlsCleanup.exe"
@@ -333,6 +333,23 @@ static int child_test(void)
                 if (ci.lpszEncryptionAlgName) LocalFree(ci.lpszEncryptionAlgName);
             }
             if (is_cert_error(e)) diagnose(inet, i, req);
+        }
+        close_site(con, req);
+    }
+    /* Diagnostics: the first site again with CeTls forced to TLS 1.0 (what the ROM
+     * SChannel negotiates), to see whether WinINet's name check depends on it. */
+    {
+        HINTERNET con, req;
+        DWORD e;
+        reg_set_dword(L"ForceTls10", 1);
+        e = send_site(inet, 0, 0, &con, &req);
+        reg_set_dword(L"ForceTls10", 0);
+        logline("[test] https://%s%s with CeTls forced to TLS 1.0: %s %lu", a8(SITES[0].host), a8(SITES[0].path),
+                e == 0 ? "OK" : "FAILED, error", e);
+        if (req && is_cert_error(e)) {
+            DWORD flags = 0, len = sizeof(flags);
+            InternetQueryOption(req, INTERNET_OPTION_SECURITY_FLAGS, &flags, &len);
+            logline("[test]   WinINet security flags 0x%08lx", flags);
         }
         close_site(con, req);
     }

@@ -98,7 +98,11 @@ already uses.
   29 was `DecryptMessage`. 1.0.6 exports everything at the ROM's ordinals and
   implements `SslCrackCertificate`; since old WinINet checks only the CN, a
   certificate whose subjectAltName covers the host (checked by CeTls, RFC
-  6125 wildcards) is reported with that host as its CN.
+  6125 wildcards) is reported with that host as its CN. Its log: nothing called
+  `SslCrackCertificate` or any unknown ordinal, so that wasn't it. 1.0.7
+  logs the first call to every entry point, returns the ROM's exact context
+  attributes (0x11c, no stream bit), and its test repeats howsmyssl with
+  CeTls forced to TLS 1.0, to see whether the name check depends on it.
 
 ## CeTls itself
 
