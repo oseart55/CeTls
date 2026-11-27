@@ -40,8 +40,8 @@
 #include <wolfssl/error-ssl.h>
 #include <wolfssl/wolfcrypt/error-crypt.h>
 
-#define CETLS_VERSION 0x0001000a          /* 1.0.10 */
-#define CETLS_VERSION_TEXT "1.0.10"
+#define CETLS_VERSION 0x00010100          /* 1.1.0 */
+#define CETLS_VERSION_TEXT "1.1.0"
 
 #define CRED_MAGIC 0x43544c43             /* 'CTLC' */
 #define CTX_MAGIC  0x43544c58             /* 'CTLX' */
@@ -77,7 +77,7 @@
 static const char PACKAGE_A[] = "Microsoft Unified Security Protocol Provider";
 static const WCHAR PACKAGE_W[] = L"Microsoft Unified Security Protocol Provider";
 static const char COMMENT_A[] = "CeTls " CETLS_VERSION_TEXT " (wolfSSL)";
-static const WCHAR COMMENT_W[] = L"CeTls " L"1.0.10" L" (wolfSSL)";
+static const WCHAR COMMENT_W[] = L"CeTls " L"1.1.0" L" (wolfSSL)";
 
 /* RSA-authenticated suites only (see user_settings.h), strongest first; static
  * RSA and CBC last, for old servers. */
@@ -106,7 +106,6 @@ typedef struct {
     DWORD outLen, outCap;
     BYTE* plain;              /* MAX_PLAIN scratch for DecryptMessage */
     int chainLogged;
-    DWORD certMode;           /* diagnostics: how the certificate is built (CertMode) */
     HCERTSTORE store;         /* the server's chain, kept open for the connection's life */
     DWORD attrsSeen[4];       /* trace: which QueryContextAttributes calls were logged */
     int encLogged, decLogged; /* trace: first Encrypt/Decrypt layout logged */
@@ -116,7 +115,6 @@ typedef struct {
 
 static CRITICAL_SECTION g_lock;
 static WOLFSSL_CTX* g_ctx;
-static WOLFSSL_CTX* g_ctx10;              /* diagnostics: TLS 1.0 only (ForceTls10) */
 static int g_inited;
 static WCHAR g_log[MAX_PATH];
 static char g_proc[40];
@@ -176,10 +174,13 @@ static void read_settings(void)
     }
 }
 
-/* Trace: 1 the first time entry point `id` is called in this process. */
+static int verbose(void);
+
+/* Trace (Verbose only): 1 the first time entry point `id` is called in this process. */
 static char g_seen[64];
 static int first(int id)
 {
+    if (!verbose()) return 0;
     if (id < 0 || id >= (int)sizeof(g_seen) || g_seen[id]) return 0;
     g_seen[id] = 1;
     return 1;
@@ -194,6 +195,16 @@ static DWORD reg_dword(const WCHAR* name)
         RegCloseKey(k);
     }
     return v;
+}
+
+/* HKLM\Software\CeTls "Verbose" = 1: log every call, buffer layout and
+ * certificate chain, for diagnosing. Otherwise one line per connection and errors.
+ * Read once per process. */
+static int g_verbose = -1;
+static int verbose(void)
+{
+    if (g_verbose < 0) g_verbose = reg_dword(L"Verbose") != 0;
+    return g_verbose;
 }
 
 /* ---- wolfSSL setup ---------------------------------------------------------- */
@@ -245,13 +256,6 @@ static int init_wolfssl(void)
                     logline("setting the cipher list failed - using wolfSSL's defaults");
                 wolfSSL_CTX_SetIORecv(g_ctx, recv_cb);
                 wolfSSL_CTX_SetIOSend(g_ctx, send_cb);
-                g_ctx10 = wolfSSL_CTX_new(wolfTLSv1_client_method());
-                if (g_ctx10) {
-                    wolfSSL_CTX_set_verify(g_ctx10, WOLFSSL_VERIFY_NONE, NULL);
-                    wolfSSL_CTX_set_cipher_list(g_ctx10, CIPHERS);
-                    wolfSSL_CTX_SetIORecv(g_ctx10, recv_cb);
-                    wolfSSL_CTX_SetIOSend(g_ctx10, send_cb);
-                }
             } else
                 logline("wolfSSL_CTX_new failed");
         } else
@@ -598,13 +602,7 @@ static SECURITY_STATUS isc(PCredHandle cred, PCtxtHandle ctx, const char* target
         if (c == NULL) return SEC_E_INSUFFICIENT_MEMORY;
         c->magic = CTX_MAGIC;
         c->started = GetTickCount();
-        {
-            int tls10 = reg_dword(L"ForceTls10") && g_ctx10;   /* diagnostics: CeTls.exe's test sets these briefly */
-            c->certMode = reg_dword(L"CertMode");
-            c->ssl = wolfSSL_new(tls10 ? g_ctx10 : g_ctx);
-            if (tls10) logline("%s: TLS 1.0 only (ForceTls10)", target ? target : "?");
-            if (c->certMode) logline("%s: certificate mode %lu (CertMode)", target ? target : "?", c->certMode);
-        }
+        c->ssl = wolfSSL_new(g_ctx);
         if (c->ssl == NULL) { logline("wolfSSL_new failed"); free_ctx(c); return SEC_E_INSUFFICIENT_MEMORY; }
         wolfSSL_SetIOReadCtx(c->ssl, c);
         wolfSSL_SetIOWriteCtx(c->ssl, c);
@@ -794,7 +792,7 @@ SECURITY_STATUS SEC_ENTRY P_EncryptMessage(PCtxtHandle h, unsigned long qop, PSe
         before[sizeof(before) - 1] = 0;
     }
     s = encrypt2(c, d);
-    if (!c->encLogged || s != SEC_E_OK) {
+    if ((!c->encLogged && verbose()) || s != SEC_E_OK) {
         if (!c->encLogged) logline("%s: first EncryptMessage, given:%s", c->host, before);
         c->encLogged = 1;
         log_layout(c, "EncryptMessage", d, s);
@@ -810,7 +808,7 @@ SECURITY_STATUS SEC_ENTRY P_DecryptMessage(PCtxtHandle h, PSecBufferDesc d, unsi
     if (qop) *qop = 0;
     if (c == NULL) return SEC_E_INVALID_HANDLE;
     s = decrypt2(c, d);
-    if (c->decLogged < 3 || (s != SEC_E_OK && s != SEC_E_INCOMPLETE_MESSAGE && s != SEC_I_CONTEXT_EXPIRED)) {
+    if ((c->decLogged < 3 && verbose()) || (s != SEC_E_OK && s != SEC_E_INCOMPLETE_MESSAGE && s != SEC_I_CONTEXT_EXPIRED)) {
         c->decLogged++;
         log_layout(c, "DecryptMessage", d, s);
     }
@@ -1131,39 +1129,11 @@ static SECURITY_STATUS remote_cert(Ctx* c, PCCERT_CONTEXT* out)
     /* A memory store with the whole chain, so the caller's chain building finds
      * the intermediates. It stays open until the connection is deleted: on CE,
      * closing it early may lose everything but the leaf. */
-    if (c->certMode == 1) {                 /* diagnostics: a standalone leaf, no store of ours */
-        const BYTE* der = wolfSSL_get_chain_cert(chain, 0);
-        int len = wolfSSL_get_chain_length(chain, 0);
-        leaf = der ? CertCreateCertificateContext(X509_ASN_ENCODING, der, (DWORD)len) : NULL;
-        if (leaf == NULL) return SEC_E_INTERNAL_ERROR;
-        c->leaf = leaf;
-        remember_leaf(leaf->pbCertEncoded, leaf->cbCertEncoded, c->host);
-#ifndef CETLS_HOST_TEST
-        if (!c->chainLogged) { c->chainLogged = 1; log_chain(c, chain, count); }
-#endif
-        *out = CertDuplicateCertificateContext(leaf);
-        return SEC_E_OK;
-    }
     st = CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0, 0, NULL);
     if (st == NULL) return SEC_E_INSUFFICIENT_MEMORY;
-    if (c->certMode == 3) {                 /* diagnostics: as close to the ROM as possible */
-        for (i = 0; i < count; i++) {
-            const BYTE* der = wolfSSL_get_chain_cert(chain, i);
-            int len = wolfSSL_get_chain_length(chain, i);
-            PCCERT_CONTEXT x = NULL;
-            BYTE hash[20];
-            DWORD hl = sizeof(hash);
-            if (der == NULL || len <= 0) continue;
-            if (CertAddEncodedCertificateToStore(st, X509_ASN_ENCODING, der, (DWORD)len, CERT_STORE_ADD_ALWAYS, &x) && x) {
-                CertGetCertificateContextProperty(x, CERT_SHA1_HASH_PROP_ID, hash, &hl);
-                if (i == 0) leaf = x; else CertFreeCertificateContext(x);
-            }
-        }
-    } else
     /* Added last-to-first: CE's memory store lists the newest first, so the
-     * server's own certificate comes first when the store is enumerated.
-     * (CertMode 2, diagnostics: the leaf only.) */
-    for (i = c->certMode == 2 ? 0 : count - 1; i >= 0; i--) {
+     * server's own certificate comes first when the store is enumerated. */
+    for (i = count - 1; i >= 0; i--) {
         const BYTE* der = wolfSSL_get_chain_cert(chain, i);
         int len = wolfSSL_get_chain_length(chain, i);
         if (der == NULL || len <= 0) continue;
@@ -1176,7 +1146,7 @@ static SECURITY_STATUS remote_cert(Ctx* c, PCCERT_CONTEXT* out)
     c->leaf = leaf;
     remember_leaf(leaf->pbCertEncoded, leaf->cbCertEncoded, c->host);
 #ifndef CETLS_HOST_TEST
-    if (!c->chainLogged) { c->chainLogged = 1; log_chain(c, chain, count); }
+    if (!c->chainLogged && verbose()) { c->chainLogged = 1; log_chain(c, chain, count); }
 #endif
     *out = CertDuplicateCertificateContext(leaf);
     return SEC_E_OK;
@@ -1192,7 +1162,7 @@ static SECURITY_STATUS query_ctx(PCtxtHandle h, unsigned long attr, void* buf, i
     if (c == NULL) return SEC_E_INVALID_HANDLE;
     if (buf == NULL) return SEC_E_INVALID_PARAMETER;
     s = query_ctx2(c, attr, buf, wide);
-    if (attr < 128 && !(c->attrsSeen[attr / 32] & (1u << (attr % 32)))) {
+    if (verbose() && attr < 128 && !(c->attrsSeen[attr / 32] & (1u << (attr % 32)))) {
         c->attrsSeen[attr / 32] |= 1u << (attr % 32);
         logline("%s: QueryContextAttributes%s(0x%lx) -> 0x%08lx", c->host, wide ? "W" : "A", attr, (unsigned long)s);
     }
@@ -1403,10 +1373,10 @@ BOOL WINAPI P_SslCrackCertificate(BYTE* pb, DWORD cb, DWORD flags, X509Certifica
     if (host_of(pb, cb, host, sizeof(host)) && cert_covers(cc, host)) {
         x->pszSubject = (char*)LocalAlloc(LPTR, strlen(host) + 4);
         if (x->pszSubject) { strcpy(x->pszSubject, "CN="); strcat(x->pszSubject, host); }
-        logline("SslCrackCertificate: the certificate covers %s (checked by CeTls)", host);
+        if (verbose()) logline("SslCrackCertificate: the certificate covers %s (checked by CeTls)", host);
     } else {
         x->pszSubject = name_str(&cc->pCertInfo->Subject);
-        logline("SslCrackCertificate: subject \"%s\"", x->pszSubject ? x->pszSubject : "?");
+        if (verbose()) logline("SslCrackCertificate: subject \"%s\"", x->pszSubject ? x->pszSubject : "?");
     }
     n = cc->pCertInfo->SubjectPublicKeyInfo.PublicKey.cbData;
     x->pPublicKey = (PctPublicKey*)LocalAlloc(LPTR, sizeof(PctPublicKey) + n);
@@ -1449,7 +1419,8 @@ BOOL WINAPI P_IsSSLServerName(PCCERT_CONTEXT cc, const WCHAR* name)
     WideCharToMultiByte(CP_ACP, 0, name, -1, host, sizeof(host), NULL, NULL);
     host[sizeof(host) - 1] = 0;
     ok = host[0] && cert_covers(cc, host);
-    logline("call: IsSSLServerName(%s) -> %s", host, ok ? "the certificate covers it" : "not covered");
+    if (!ok || verbose())
+        logline("%s: the certificate doesn't cover this name%s", host, ok ? " (wrong: it does)" : "");
     return ok;
 #endif
 }

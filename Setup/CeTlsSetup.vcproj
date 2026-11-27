@@ -205,10 +205,6 @@
 				RelativePath=".\setup.c"
 				>
 			</File>
-			<File
-				RelativePath=".\moddump.c"
-				>
-			</File>
 		</Filter>
 	</Files>
 	<Globals>

@@ -126,6 +126,11 @@ already uses.
   ordinal 16 without a name, so WinINet found nothing and failed every name.
   1.0.10 implements it (subjectAltName DNS names, else the CN; RFC 6125
   wildcards) and exports all five by name.
+  Its log: howsmyssl (TLS 1.2), raw.githubusercontent.com and Google work.
+  api.github.com fails only because its root (Sectigo R46) isn't on the device;
+  Wikipedia has only an ECDSA certificate. 1.1.0 drops the experiments (the
+  ROM and module dumps, certificate variants, per-check retries) and logs one
+  line per connection unless asked for more (see **Log** below).
 
 ## CeTls itself
 
@@ -166,7 +171,10 @@ boot always brings the ROM SChannel back. App Store has its own TLS
 (CeHttps), so it keeps working whatever happens to `schannel.dll`.
 
 **Log:** `CeTls.log` next to `CeTls.exe`: one line per connection (host,
-protocol, cipher, time), and any errors. Never any data.
+protocol, cipher, time), and any errors. Never any data. For diagnosing, set
+the DWORD `HKLM\Software\CeTls\Verbose` to 1: every call, buffer layout and
+certificate chain is logged too (read when a program loads CeTls, so restart
+the program or soft-reset after changing it).
 
 **Testing on a PC:** `sh Provider/test/run.sh` builds `cetls.c` on Linux and
 runs it against a local OpenSSL server the way WinINet drives SChannel: every
