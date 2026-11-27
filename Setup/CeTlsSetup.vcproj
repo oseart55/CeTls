@@ -64,7 +64,7 @@
 			<Tool
 				Name="VCLinkerTool"
 				AdditionalOptions=" /subsystem:windowsce,5.01"
-				AdditionalDependencies="wininet.lib"
+				AdditionalDependencies="wininet.lib ws2.lib crypt32.lib"
 				OutputFile="$(OutDir)/CeTls.exe"
 				LinkIncremental="2"
 				DelayLoadDLLs="$(NOINHERIT)"
@@ -151,7 +151,7 @@
 			<Tool
 				Name="VCLinkerTool"
 				AdditionalOptions=" /subsystem:windowsce,5.01"
-				AdditionalDependencies="wininet.lib"
+				AdditionalDependencies="wininet.lib ws2.lib crypt32.lib"
 				OutputFile="$(OutDir)/CeTls.exe"
 				LinkIncremental="1"
 				DelayLoadDLLs="$(NOINHERIT)"

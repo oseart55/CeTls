@@ -85,7 +85,13 @@ already uses.
   passes `SECBUFFER_TOKEN` for the header and trailer of `EncryptMessage`
   (the older convention), which 1.0.3 rejected. 1.0.4 accepts both
   conventions and adds the chain to the store so the server's own
-  certificate is listed first, which WinINet's name check seems to need.
+  certificate is listed first, which WinINet's name check seems to need. Its log: **data flows** - with only the name check
+  ignored, requests and responses went through CeTls for howsmyssl,
+  raw.githubusercontent.com and Google (TLS 1.2). The name check still fails
+  with the server's certificate listed first. 1.0.5 tags certificates with
+  both encodings, as desktop SChannel does, and CeTls.exe now drives the ROM
+  SChannel to howsmyssl before installing and logs exactly what it hands
+  back, to compare.
 
 ## CeTls itself
 

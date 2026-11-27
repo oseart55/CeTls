@@ -10,17 +10,24 @@
  *   CeTls.exe /refresh /quiet  after an App Store update: update the installed copy
  *   CeTls.exe /uninstall /quiet  App Store's uninstall hook
  *   CeTls.exe /test            (internal) the WinINet test, in a fresh process
+ *   CeTls.exe /romdump         (internal) before installing: drive the ROM SChannel
+ *                              to one site and log exactly what it hands back
  *   CeTls.exe /finish          (internal) at startup: finish an uninstall that
  *                              couldn't delete a DLL in use
  *
  * Log: CeTls.log next to the exe (the DLL logs its connections there too).
  */
+#include <winsock2.h>
 #include <windows.h>
 #include <wininet.h>
+#define SECURITY_WIN32
+#include <wincrypt.h>
+#include <sspi.h>
+#include <schnlsp.h>
 #include <stdio.h>
 #include <string.h>
 
-#define VERSION "1.0.4"
+#define VERSION "1.0.5"
 #define TITLE L"CeTls"
 #define TARGET L"\\Windows\\schannel.dll"
 #define CLEANUP_EXE L"\\Windows\\CeTlsCleanup.exe"
@@ -354,6 +361,168 @@ static int run_test(void)
     return (int)code;
 }
 
+/* ---- ROM dump: what the ROM SChannel hands a caller, to compare with CeTls ---------- */
+
+typedef struct { unsigned long dwVersion; void* fn[26]; } SspiTable;
+typedef SECURITY_STATUS (SEC_ENTRY *AchFn)(char*, char*, unsigned long, void*, void*, void*, void*, PCredHandle, PTimeStamp);
+typedef SECURITY_STATUS (SEC_ENTRY *IscFn)(PCredHandle, PCtxtHandle, char*, unsigned long, unsigned long, unsigned long,
+                                            PSecBufferDesc, unsigned long, PCtxtHandle, PSecBufferDesc, unsigned long*, PTimeStamp);
+typedef SECURITY_STATUS (SEC_ENTRY *QcaFn)(PCtxtHandle, unsigned long, void*);
+typedef SECURITY_STATUS (SEC_ENTRY *FcbFn)(void*);
+typedef SECURITY_STATUS (SEC_ENTRY *DscFn)(PCtxtHandle);
+typedef SECURITY_STATUS (SEC_ENTRY *FchFn)(PCredHandle);
+
+static void dump_cert(const char* label, PCCERT_CONTEXT c)
+{
+    WCHAR name[160];
+    DWORD id = 0;
+    name[0] = 0;
+    CertNameToStr(c->dwCertEncodingType, &c->pCertInfo->Subject, CERT_SIMPLE_NAME_STR, name, 160);
+    logline("[rom]   %s: encoding 0x%08lx, %lu bytes, \"%s\"", label, c->dwCertEncodingType, c->cbCertEncoded, a8(name));
+    while ((id = CertEnumCertificateContextProperties(c, id)) != 0) {
+        DWORD sz = 0;
+        BYTE v[64];
+        char hex[140];
+        int i, n = 0;
+        hex[0] = 0;
+        CertGetCertificateContextProperty(c, id, NULL, &sz);
+        if (sz && sz <= sizeof(v) && CertGetCertificateContextProperty(c, id, v, &sz))
+            for (i = 0; i < (int)sz && n < 130; i++) n += _snprintf(hex + n, sizeof(hex) - n, "%02x", v[i]);
+        hex[sizeof(hex) - 1] = 0;
+        logline("[rom]     property %lu: %lu bytes %s", id, sz, hex);
+    }
+}
+
+static int romdump(void)
+{
+    static const char HOST[] = "www.howsmyssl.com";
+    HMODULE m;
+    SspiTable* t;
+    WSADATA wd;
+    SOCKET s = INVALID_SOCKET;
+    struct hostent* he;
+    struct sockaddr_in a;
+    CredHandle cred;
+    CtxtHandle ctx;
+    TimeStamp ts;
+    SCHANNEL_CRED sc;
+    SecBuffer ib[2], ob[1];
+    SecBufferDesc in, out;
+    unsigned long attrs;
+    SECURITY_STATUS r = SEC_E_OK;
+    static char io[32768];
+    int n = 0, first = 1, rounds = 0;
+    DWORD tmo = 15000;
+    typedef void* (SEC_ENTRY *InitFn)(void);
+    InitFn init;
+
+    m = LoadLibrary(L"schannel.dll");
+    init = m ? (InitFn)GetProcAddress(m, L"InitSecurityInterfaceA") : NULL;
+    if (init == NULL || GetProcAddress(m, L"CeTlsVersion")) {
+        logline("[rom] skipped: the schannel.dll in use isn't the ROM one");
+        return 0;
+    }
+    t = (SspiTable*)init();
+    memset(&sc, 0, sizeof(sc));
+    sc.dwVersion = SCHANNEL_CRED_VERSION;
+    sc.grbitEnabledProtocols = 0xa0;                 /* what WinINet asks for */
+    sc.dwFlags = 0x18;
+    r = ((AchFn)t->fn[2])(NULL, "Microsoft Unified Security Protocol Provider", SECPKG_CRED_OUTBOUND, NULL, &sc,
+                          NULL, NULL, &cred, &ts);
+    if (r != SEC_E_OK) { logline("[rom] AcquireCredentialsHandle: 0x%08lx", r); return 0; }
+
+    WSAStartup(MAKEWORD(2, 2), &wd);
+    he = gethostbyname(HOST);
+    if (he == NULL) { logline("[rom] can't resolve %s (%d)", HOST, WSAGetLastError()); return 0; }
+    s = socket(AF_INET, SOCK_STREAM, 0);
+    memset(&a, 0, sizeof(a));
+    a.sin_family = AF_INET;
+    a.sin_port = htons(443);
+    memcpy(&a.sin_addr, he->h_addr_list[0], 4);
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char*)&tmo, sizeof(tmo));
+    if (connect(s, (struct sockaddr*)&a, sizeof(a)) != 0) { logline("[rom] can't connect (%d)", WSAGetLastError()); closesocket(s); return 0; }
+
+    for (;;) {
+        if (!first && (n == 0 || r == SEC_E_INCOMPLETE_MESSAGE)) {
+            int k = recv(s, io + n, sizeof(io) - n, 0);
+            if (k <= 0) { logline("[rom] the server closed during the handshake (%d)", WSAGetLastError()); goto done; }
+            n += k;
+        }
+        ib[0].BufferType = SECBUFFER_TOKEN; ib[0].pvBuffer = io; ib[0].cbBuffer = n;
+        ib[1].BufferType = SECBUFFER_EMPTY; ib[1].pvBuffer = NULL; ib[1].cbBuffer = 0;
+        in.ulVersion = SECBUFFER_VERSION; in.cBuffers = 2; in.pBuffers = ib;
+        ob[0].BufferType = SECBUFFER_TOKEN; ob[0].pvBuffer = NULL; ob[0].cbBuffer = 0;
+        out.ulVersion = SECBUFFER_VERSION; out.cBuffers = 1; out.pBuffers = ob;
+        r = ((IscFn)t->fn[5])(&cred, first ? NULL : &ctx, (char*)HOST, 0x11c, 0, SECURITY_NATIVE_DREP,
+                              first ? NULL : &in, 0, &ctx, &out, &attrs, &ts);
+        first = 0;
+        if (++rounds > 30) { logline("[rom] too many handshake rounds"); goto done; }
+        if (r == SEC_E_INCOMPLETE_MESSAGE) continue;
+        if (r != SEC_E_OK && r != SEC_I_CONTINUE_NEEDED) { logline("[rom] InitializeSecurityContext: 0x%08lx", r); goto done; }
+        if (ob[0].cbBuffer && ob[0].pvBuffer) {
+            send(s, (const char*)ob[0].pvBuffer, ob[0].cbBuffer, 0);
+            ((FcbFn)t->fn[15])(ob[0].pvBuffer);
+        }
+        if (ib[1].BufferType == SECBUFFER_EXTRA) { memmove(io, io + n - ib[1].cbBuffer, ib[1].cbBuffer); n = ib[1].cbBuffer; }
+        else n = 0;
+        if (r == SEC_E_OK) break;
+    }
+    logline("[rom] handshake with %s done; context attributes 0x%08lx", HOST, attrs);
+    {
+        PCCERT_CONTEXT cert = NULL;
+        SecPkgContext_ConnectionInfo ci;
+        SecPkgContext_StreamSizes ss;
+        unsigned long probe[] = { 0x00, 0x01, 0x02, 0x03, 0x05, 0x50, 0x51, 0x52, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5b, 0x5c, 0x5d, 0x5e };
+        static BYTE junk[512];
+        int i;
+        r = ((QcaFn)t->fn[10])(&ctx, SECPKG_ATTR_REMOTE_CERT_CONTEXT, &cert);
+        logline("[rom] QueryContextAttributesA(0x53) -> 0x%08lx", r);
+        if (r == SEC_E_OK && cert) {
+            PCCERT_CONTEXT x = NULL;
+            int k = 0;
+            dump_cert("returned certificate", cert);
+            while ((x = CertEnumCertificatesInStore(cert->hCertStore, x)) != NULL) {
+                char lbl[24];
+                _snprintf(lbl, sizeof(lbl), "store [%d]", ++k);
+                dump_cert(lbl, x);
+            }
+            logline("[rom]   its store lists %d certificate(s)", k);
+            CertFreeCertificateContext(cert);
+        }
+        memset(&ci, 0, sizeof(ci));
+        r = ((QcaFn)t->fn[10])(&ctx, SECPKG_ATTR_CONNECTION_INFO, &ci);
+        logline("[rom] QueryContextAttributesA(0x5a) -> 0x%08lx: protocol 0x%lx, cipher 0x%x %lu-bit, hash 0x%x %lu-bit, exchange 0x%x %lu-bit",
+                r, ci.dwProtocol, ci.aiCipher, ci.dwCipherStrength, ci.aiHash, ci.dwHashStrength, ci.aiExch, ci.dwExchStrength);
+        memset(&ss, 0, sizeof(ss));
+        r = ((QcaFn)t->fn[10])(&ctx, SECPKG_ATTR_STREAM_SIZES, &ss);
+        logline("[rom] QueryContextAttributesA(0x4) -> 0x%08lx: header %lu, trailer %lu, max %lu, buffers %lu, block %lu",
+                r, ss.cbHeader, ss.cbTrailer, ss.cbMaximumMessage, ss.cBuffers, ss.cbBlockSize);
+        for (i = 0; i < (int)(sizeof(probe) / sizeof(probe[0])); i++) {
+            memset(junk, 0, sizeof(junk));
+            r = ((QcaFn)t->fn[10])(&ctx, probe[i], junk);
+            logline("[rom] QueryContextAttributesA(0x%lx) -> 0x%08lx", probe[i], r);
+        }
+    }
+    ((DscFn)t->fn[8])(&ctx);
+done:
+    ((FchFn)t->fn[3])(&cred);
+    if (s != INVALID_SOCKET) closesocket(s);
+    return 0;
+}
+
+static void run_romdump(void)
+{
+    PROCESS_INFORMATION pi;
+    memset(&pi, 0, sizeof(pi));
+    if (!CreateProcess(g_self, L"/romdump", NULL, NULL, FALSE, 0, NULL, NULL, NULL, &pi)) return;
+    if (WaitForSingleObject(pi.hProcess, 60000) == WAIT_TIMEOUT) {
+        logline("[rom] didn't finish in a minute - ending it");
+        TerminateProcess(pi.hProcess, 0);
+    }
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+}
+
 /* ---- install / uninstall ------------------------------------------------------------ */
 
 static void forget_cleanup(void)
@@ -376,6 +545,7 @@ static int install(void)
         if (say(L"\\Windows\\schannel.dll is a file CeTls didn't put there (perhaps left over from a test). Replace it?",
                 MB_YESNO | MB_ICONQUESTION) != IDYES) return 0;
     }
+    if (st == ST_ROM) run_romdump();             /* diagnostics: the ROM's answers, to compare */
     forget_cleanup();
     reg_set_str(L"Log", g_log);
     if (!CopyFile(g_dll, TARGET, FALSE)) {
@@ -487,6 +657,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPWSTR cmd, int show)
 
     if (_wcsnicmp(cmd, L"/test", 5) == 0) return child_test();
     if (_wcsnicmp(cmd, L"/finish", 7) == 0) return finish();
+    if (_wcsnicmp(cmd, L"/romdump", 8) == 0) return romdump();
     if (_wcsnicmp(cmd, L"/uninstall", 10) == 0) {
         int u = uninstall();
         say(u == 1 ? L"CeTls is removed; the original schannel.dll is back." :

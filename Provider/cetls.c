@@ -40,8 +40,8 @@
 #include <wolfssl/error-ssl.h>
 #include <wolfssl/wolfcrypt/error-crypt.h>
 
-#define CETLS_VERSION 0x00010004          /* 1.0.4 */
-#define CETLS_VERSION_TEXT "1.0.4"
+#define CETLS_VERSION 0x00010005          /* 1.0.5 */
+#define CETLS_VERSION_TEXT "1.0.5"
 
 #define CRED_MAGIC 0x43544c43             /* 'CTLC' */
 #define CTX_MAGIC  0x43544c58             /* 'CTLX' */
@@ -77,7 +77,7 @@
 static const char PACKAGE_A[] = "Microsoft Unified Security Protocol Provider";
 static const WCHAR PACKAGE_W[] = L"Microsoft Unified Security Protocol Provider";
 static const char COMMENT_A[] = "CeTls " CETLS_VERSION_TEXT " (wolfSSL)";
-static const WCHAR COMMENT_W[] = L"CeTls " L"1.0.4" L" (wolfSSL)";
+static const WCHAR COMMENT_W[] = L"CeTls " L"1.0.5" L" (wolfSSL)";
 
 /* RSA-authenticated suites only (see user_settings.h), strongest first; static
  * RSA and CBC last, for old servers. */
@@ -1035,8 +1035,8 @@ static SECURITY_STATUS remote_cert(Ctx* c, PCCERT_CONTEXT* out)
         const BYTE* der = wolfSSL_get_chain_cert(chain, i);
         int len = wolfSSL_get_chain_length(chain, i);
         if (der == NULL || len <= 0) continue;
-        if (!CertAddEncodedCertificateToStore(st, X509_ASN_ENCODING, der, (DWORD)len, CERT_STORE_ADD_ALWAYS,
-                                              i == 0 ? &leaf : NULL))
+        if (!CertAddEncodedCertificateToStore(st, X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, der, (DWORD)len,
+                                              CERT_STORE_ADD_ALWAYS, i == 0 ? &leaf : NULL))
             logline("%s: crypt32 couldn't read certificate %d of %d (0x%08lx)", c->host, i + 1, count, GetLastError());
     }
     if (leaf == NULL) { CertCloseStore(st, 0); return SEC_E_INTERNAL_ERROR; }
