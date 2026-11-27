@@ -79,7 +79,13 @@ already uses.
   device doesn't have. WinINet now reports only "name doesn't match" (12038),
   even for an exact match. 1.0.3 traces every attribute WinINet asks for, the
   buffers it passes to EncryptMessage / DecryptMessage, and crypt32's own SSL
-  policy check with the host name.
+  policy check with the host name. Its log: this crypt32 has no
+  `CertVerifyCertificateChainPolicy`, so WinINet checks the name itself; it
+  only asks for the certificate (0x53) and connection info (0x5a); and it
+  passes `SECBUFFER_TOKEN` for the header and trailer of `EncryptMessage`
+  (the older convention), which 1.0.3 rejected. 1.0.4 accepts both
+  conventions and adds the chain to the store so the server's own
+  certificate is listed first, which WinINet's name check seems to need.
 
 ## CeTls itself
 

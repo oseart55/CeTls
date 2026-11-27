@@ -118,9 +118,10 @@ int main(int argc, char** argv)
         len += sprintf(req + len, "\r\n\r\n");
         buf = malloc(sz.cbHeader + len + sz.cbTrailer);
         memcpy(buf + sz.cbHeader, req, len);
-        db[0].BufferType = SECBUFFER_STREAM_HEADER; db[0].pvBuffer = buf; db[0].cbBuffer = sz.cbHeader;
+        /* TOKENBUF=1: WinINet on CE's convention, SECBUFFER_TOKEN for header and trailer */
+        db[0].BufferType = getenv("TOKENBUF") ? SECBUFFER_TOKEN : SECBUFFER_STREAM_HEADER; db[0].pvBuffer = buf; db[0].cbBuffer = sz.cbHeader;
         db[1].BufferType = SECBUFFER_DATA; db[1].pvBuffer = buf + sz.cbHeader; db[1].cbBuffer = len;
-        db[2].BufferType = SECBUFFER_STREAM_TRAILER; db[2].pvBuffer = buf + sz.cbHeader + len; db[2].cbBuffer = sz.cbTrailer;
+        db[2].BufferType = getenv("TOKENBUF") ? SECBUFFER_TOKEN : SECBUFFER_STREAM_TRAILER; db[2].pvBuffer = buf + sz.cbHeader + len; db[2].cbBuffer = sz.cbTrailer;
         db[3].BufferType = SECBUFFER_EMPTY; db[3].pvBuffer = NULL; db[3].cbBuffer = 0;
         dd.ulVersion = 0; dd.cBuffers = 4; dd.pBuffers = db;
         r = ((ENC)t->fn[24])(&ctx, 0, &dd, 0);

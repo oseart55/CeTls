@@ -40,8 +40,8 @@
 #include <wolfssl/error-ssl.h>
 #include <wolfssl/wolfcrypt/error-crypt.h>
 
-#define CETLS_VERSION 0x00010003          /* 1.0.3 */
-#define CETLS_VERSION_TEXT "1.0.3"
+#define CETLS_VERSION 0x00010004          /* 1.0.4 */
+#define CETLS_VERSION_TEXT "1.0.4"
 
 #define CRED_MAGIC 0x43544c43             /* 'CTLC' */
 #define CTX_MAGIC  0x43544c58             /* 'CTLX' */
@@ -77,7 +77,7 @@
 static const char PACKAGE_A[] = "Microsoft Unified Security Protocol Provider";
 static const WCHAR PACKAGE_W[] = L"Microsoft Unified Security Protocol Provider";
 static const char COMMENT_A[] = "CeTls " CETLS_VERSION_TEXT " (wolfSSL)";
-static const WCHAR COMMENT_W[] = L"CeTls " L"1.0.3" L" (wolfSSL)";
+static const WCHAR COMMENT_W[] = L"CeTls " L"1.0.4" L" (wolfSSL)";
 
 /* RSA-authenticated suites only (see user_settings.h), strongest first; static
  * RSA and CBC last, for old servers. */
@@ -764,6 +764,16 @@ static SECURITY_STATUS encrypt2(Ctx* c, PSecBufferDesc d)
     hdr = find_buf(d, SECBUFFER_STREAM_HEADER);
     data = find_buf(d, SECBUFFER_DATA);
     trl = find_buf(d, SECBUFFER_STREAM_TRAILER);
+    /* WinINet on CE uses the older convention: SECBUFFER_TOKEN for both the
+     * header (before the data) and the trailer (after it). */
+    if (data && (hdr == NULL || trl == NULL)) {
+        unsigned long i, di = (unsigned long)(data - d->pBuffers);
+        for (i = 0; i < d->cBuffers; i++)
+            if ((d->pBuffers[i].BufferType & ~SECBUFFER_ATTRMASK) == SECBUFFER_TOKEN) {
+                if (i < di && hdr == NULL) hdr = &d->pBuffers[i];
+                else if (i > di && trl == NULL) trl = &d->pBuffers[i];
+            }
+    }
     if (hdr == NULL || data == NULL || trl == NULL) return SEC_E_INVALID_TOKEN;
     capH = hdr->cbBuffer;
     capD = data->cbBuffer;
@@ -808,6 +818,7 @@ static SECURITY_STATUS decrypt2(Ctx* c, PSecBufferDesc d)
     if (!c->open) return SEC_E_CONTEXT_EXPIRED;
     if (d == NULL || d->cBuffers < 2 || d->pBuffers == NULL) return SEC_E_INVALID_TOKEN;
     b = find_buf(d, SECBUFFER_DATA);
+    if (b == NULL) b = find_buf(d, SECBUFFER_TOKEN);         /* older convention */
     if (b == NULL) return SEC_E_INVALID_TOKEN;
     p = (BYTE*)b->pvBuffer;
     n = b->cbBuffer;
@@ -984,7 +995,7 @@ static void log_chain(Ctx* c, WOLFSSL_X509_CHAIN* sent, int count)
     while ((x = CertEnumCertificatesInStore(c->store, x)) != NULL && n < 8)
         certs[n++] = CertDuplicateCertificateContext(x);
     if (x) CertFreeCertificateContext(x);
-    logline("%s: the server sent %d certificate(s); the store holds %d", c->host, count, n);
+    logline("%s: the server sent %d certificate(s); the store lists %d, in this order:", c->host, count, n);
     for (i = 0; i < n; i++) {
         WCHAR subj[120];
         int issuerSent = 0;
@@ -1017,7 +1028,10 @@ static SECURITY_STATUS remote_cert(Ctx* c, PCCERT_CONTEXT* out)
      * closing it early may lose everything but the leaf. */
     st = CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0, 0, NULL);
     if (st == NULL) return SEC_E_INSUFFICIENT_MEMORY;
-    for (i = 0; i < count; i++) {
+    /* Added last-to-first: CE's memory store lists the newest first, so the
+     * server's own certificate comes first when the store is enumerated, as
+     * WinINet's own name check seems to expect. */
+    for (i = count - 1; i >= 0; i--) {
         const BYTE* der = wolfSSL_get_chain_cert(chain, i);
         int len = wolfSSL_get_chain_length(chain, i);
         if (der == NULL || len <= 0) continue;

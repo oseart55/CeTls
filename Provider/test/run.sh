@@ -36,7 +36,7 @@ fails=0
 run() {  # name, server options, seed, read size, pad the request to 16 KB?
   openssl s_server -accept 4434 -cert leaf.crt -key leaf.key -cert_chain ca.crt -WWW -quiet $2 >/dev/null 2>&1 &
   sp=$!; sleep 0.6
-  out=$(PAD=$5 timeout 60 ./client localhost 4434 /big.txt $3 $4 got.bin 2>&1 || true)
+  out=$(PAD=$5 TOKENBUF=$6 timeout 60 ./client localhost 4434 /big.txt $3 $4 got.bin 2>&1 || true)
   kill $sp 2>/dev/null; wait $sp 2>/dev/null || true
   hs=$(echo "$out" | sed -n 's/^cetls: localhost: \([^(]*\).*/\1/p' | head -1)
   body=$(python3 -c "
@@ -51,6 +51,7 @@ i=d.find(b'\r\n\r\n'); print('MATCHES' if d[i+4:]==open('big.txt','rb').read() e
 run "TLS 1.2"                ""                                     11 1
 run "TLS 1.2"                ""                                     12 7
 run "TLS 1.2"                ""                                     13 16500
+run "TLS 1.2 token buffers" ""                                     24 900   1 1
 run "TLS 1.2 ChaCha20"       "-cipher ECDHE-RSA-CHACHA20-POLY1305"  14 300   1
 run "TLS 1.2 AES256-GCM"     "-cipher ECDHE-RSA-AES256-GCM-SHA384"  15 900   1
 run "TLS 1.2 ECDHE CBC"      "-cipher ECDHE-RSA-AES128-SHA"         16 450   1
