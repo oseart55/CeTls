@@ -44,7 +44,26 @@ already uses.
   `\Windows\schannel.dll`, it is loaded instead of the ROM module, and deleting
   it brings the ROM copy back (SchShadow 1.0).
 - **WinINet uses the ANSI SSPI interface** (`InitSecurityInterfaceA`), not the
-  Unicode one.
+  Unicode one (SchShadow 1.1). The calls, in order: `EnumerateSecurityPackagesA`;
+  `AcquireCredentialsHandleA` for the "Microsoft Unified Security Protocol
+  Provider" with an `SCHANNEL_CRED` asking for SSL 3.0 + TLS 1.0 (`0xa0`) and
+  flags `0x18` (no default credentials, **manual certificate validation**);
+  then `InitializeSecurityContextA` with the host name, `ISC_REQ` flags `0x11c`
+  (allocate memory, confidentiality, replay and sequence detection) and one
+  empty token buffer. In the ROM's ANSI table, `EncryptMessage` and
+  `DecryptMessage` are `SealMessage` and `UnsealMessage`.
+- **So WinINet checks certificates itself**, against the system ROOT store.
+  A replacement SChannel can offer TLS 1.2 / 1.3 regardless of the `0xa0`
+  mask, but trust also depends on what's in that store and whether crypt32
+  can check modern signatures. `RootTest` checks that.
+
+## Running the root test
+
+Install **RootTest** from App Store and run it, with Wi-Fi on. It checks whether
+crypt32 can verify a SHA-256 signature, tries a TLS 1.0 site with a Let's
+Encrypt certificate, adds **ISRG Root X1** (Let's Encrypt's root) to the root
+store, and tries again. The root stays; uninstalling RootTest in App Store
+(or `RootTest.exe /remove`) takes it out again. Log: `RootTest.log`.
 
 ## Running the shadow test
 
