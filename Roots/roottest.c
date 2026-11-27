@@ -22,7 +22,7 @@
 #include <string.h>
 #include "isrgx1.h"
 
-#define VERSION "1.0"
+#define VERSION "1.1"
 #define TITLE L"RootTest"
 #define REGKEY L"Software\\CeTls\\Roots"
 
@@ -151,11 +151,93 @@ static void check_sha256(void)
 
 /* ---- 2/4. WinINet, in a fresh process ---------------------------------------- */
 
-static const WCHAR* URLS[] = {
-    L"https://tls-v1-0.badssl.com:1010/",       /* TLS 1.0 only, Let's Encrypt certificate */
-    L"https://tls-v1-1.badssl.com:1011/",       /* TLS 1.1 only: expected to fail (no TLS 1.1 in ROM) */
-    NULL
+static const char* inet_error(DWORD e);
+
+/* host, port, path */
+static const struct { const WCHAR* host; INTERNET_PORT port; const WCHAR* path; } SITES[] = {
+    { L"www.howsmyssl.com", 443, L"/a/check" },  /* worked with the ROM TLS before: what does a trusted one look like? */
+    { L"tls-v1-0.badssl.com", 1010, L"/" },     /* TLS 1.0 only, failed on trust */
+    { L"tls-v1-1.badssl.com", 1011, L"/" },     /* TLS 1.1 only: expected to fail (no TLS 1.1 in ROM) */
+    { NULL, 0, NULL }
 };
+
+#ifndef INTERNET_OPTION_SECURITY_CERTIFICATE_STRUCT
+#define INTERNET_OPTION_SECURITY_CERTIFICATE_STRUCT 32
+#endif
+static const struct { DWORD flag; const char* name; } IGNORES[] = {
+    { SECURITY_FLAG_IGNORE_UNKNOWN_CA, "unknown CA (the chain doesn't reach a trusted root)" },
+    { SECURITY_FLAG_IGNORE_REVOCATION, "revocation check" },
+    { SECURITY_FLAG_IGNORE_CERT_DATE_INVALID, "certificate dates" },
+    { SECURITY_FLAG_IGNORE_CERT_CN_INVALID, "certificate name" },
+    { SECURITY_FLAG_IGNORE_WRONG_USAGE, "certificate usage" },
+    { 0, NULL }
+};
+
+static void log_ft(const char* what, FILETIME ft)
+{
+    SYSTEMTIME st;
+    if (FileTimeToSystemTime(&ft, &st))
+        logline("      %s %04d-%02d-%02d", what, st.wYear, st.wMonth, st.wDay);
+}
+
+static void log_cert(HINTERNET req)
+{
+    INTERNET_CERTIFICATE_INFO ci;
+    DWORD len = sizeof(ci);
+    memset(&ci, 0, sizeof(ci));
+    if (!InternetQueryOption(req, INTERNET_OPTION_SECURITY_CERTIFICATE_STRUCT, &ci, &len)) {
+        logline("      (no certificate details: %lu)", GetLastError());
+        return;
+    }
+    logline("      subject: %s", ci.lpszSubjectInfo ? a8(ci.lpszSubjectInfo) : "?");
+    logline("      issuer:  %s", ci.lpszIssuerInfo ? a8(ci.lpszIssuerInfo) : "?");
+    log_ft("valid from", ci.ftStart);
+    log_ft("valid to  ", ci.ftExpiry);
+    logline("      protocol %s, signature %s, encryption %s, %lu-bit",
+            ci.lpszProtocolName ? a8(ci.lpszProtocolName) : "?",
+            ci.lpszSignatureAlgName ? a8(ci.lpszSignatureAlgName) : "?",
+            ci.lpszEncryptionAlgName ? a8(ci.lpszEncryptionAlgName) : "?", ci.dwKeySize);
+    if (ci.lpszSubjectInfo) LocalFree(ci.lpszSubjectInfo);
+    if (ci.lpszIssuerInfo) LocalFree(ci.lpszIssuerInfo);
+    if (ci.lpszProtocolName) LocalFree(ci.lpszProtocolName);
+    if (ci.lpszSignatureAlgName) LocalFree(ci.lpszSignatureAlgName);
+    if (ci.lpszEncryptionAlgName) LocalFree(ci.lpszEncryptionAlgName);
+}
+
+/* One request; extra = security flags to add. Returns 0 or the WinINet error. */
+static DWORD try_site(HINTERNET inet, int i, DWORD extra, int details)
+{
+    HINTERNET con, req;
+    DWORD e = 0, t0 = GetTickCount();
+    con = InternetConnect(inet, SITES[i].host, SITES[i].port, NULL, NULL, INTERNET_SERVICE_HTTP, 0, 0);
+    if (con == NULL) return GetLastError();
+    req = HttpOpenRequest(con, L"GET", SITES[i].path, NULL, NULL, NULL,
+                          INTERNET_FLAG_SECURE | INTERNET_FLAG_RELOAD | INTERNET_FLAG_NO_CACHE_WRITE |
+                          INTERNET_FLAG_PRAGMA_NOCACHE, 0);
+    if (req == NULL) { e = GetLastError(); InternetCloseHandle(con); return e; }
+    if (extra) {
+        DWORD flags = 0, len = sizeof(flags);
+        InternetQueryOption(req, INTERNET_OPTION_SECURITY_FLAGS, &flags, &len);
+        flags |= extra;
+        InternetSetOption(req, INTERNET_OPTION_SECURITY_FLAGS, &flags, sizeof(flags));
+    }
+    if (!HttpSendRequest(req, NULL, 0, NULL, 0)) e = GetLastError();
+    if (details) {
+        DWORD flags = 0, len = sizeof(flags);
+        if (e == 0) {
+            DWORD status = 0, slen = sizeof(status);
+            HttpQueryInfo(req, HTTP_QUERY_STATUS_CODE | HTTP_QUERY_FLAG_NUMBER, &status, &slen, NULL);
+            logline("    OK, HTTP %lu (%lu ms)", status, GetTickCount() - t0);
+        } else
+            logline("    failed: error %lu %s (%lu ms)", e, inet_error(e), GetTickCount() - t0);
+        if (InternetQueryOption(req, INTERNET_OPTION_SECURITY_FLAGS, &flags, &len))
+            logline("      security flags 0x%08lx", flags);
+        log_cert(req);
+    }
+    InternetCloseHandle(req);
+    InternetCloseHandle(con);
+    return e;
+}
 
 static const char* inet_error(DWORD e)
 {
@@ -173,28 +255,36 @@ static const char* inet_error(DWORD e)
     }
 }
 
+static int is_cert_error(DWORD e)
+{
+    return e == 12055 || e == 12045 || e == 12057 || e == 12037 || e == 12038 || e == 12169 || e == 12179;
+}
+
 static void child_test(const WCHAR* label)
 {
     HINTERNET inet = InternetOpen(L"RootTest", INTERNET_OPEN_TYPE_PRECONFIG, NULL, NULL, 0);
-    int i;
-    for (i = 0; inet && URLS[i]; i++) {
-        DWORD t0 = GetTickCount(), timeout = 30000;
-        HINTERNET h;
-        InternetSetOption(inet, INTERNET_OPTION_CONNECT_TIMEOUT, &timeout, sizeof(timeout));
-        InternetSetOption(inet, INTERNET_OPTION_RECEIVE_TIMEOUT, &timeout, sizeof(timeout));
-        h = InternetOpenUrl(inet, URLS[i], NULL, 0, INTERNET_FLAG_RELOAD | INTERNET_FLAG_NO_CACHE_WRITE, 0);
-        if (h) {
-            DWORD status = 0, len = sizeof(status);
-            HttpQueryInfo(h, HTTP_QUERY_STATUS_CODE | HTTP_QUERY_FLAG_NUMBER, &status, &len, NULL);
-            logline("[%s] %s: OK, HTTP %lu (%lu ms)", a8(label), a8(URLS[i]), status, GetTickCount() - t0);
-            InternetCloseHandle(h);
-        } else {
-            DWORD e = GetLastError();
-            logline("[%s] %s: failed, error %lu %s (%lu ms)", a8(label), a8(URLS[i]), e, inet_error(e), GetTickCount() - t0);
+    DWORD timeout = 30000;
+    int i, k;
+    if (inet == NULL) { logline("[%s] InternetOpen failed (%lu)", a8(label), GetLastError()); return; }
+    InternetSetOption(inet, INTERNET_OPTION_CONNECT_TIMEOUT, &timeout, sizeof(timeout));
+    InternetSetOption(inet, INTERNET_OPTION_RECEIVE_TIMEOUT, &timeout, sizeof(timeout));
+    for (i = 0; SITES[i].host; i++) {
+        DWORD e;
+        logline("[%s] https://%s:%u%s", a8(label), a8(SITES[i].host), SITES[i].port, a8(SITES[i].path));
+        e = try_site(inet, i, 0, 1);
+        if (!is_cert_error(e)) continue;
+        /* Which check fails? Ignore one at a time. */
+        for (k = 0; IGNORES[k].name; k++) {
+            DWORD e2 = try_site(inet, i, IGNORES[k].flag, 0);
+            logline("    ignoring only the %s: %s", IGNORES[k].name, e2 == 0 ? "OK  <-- this is the failing check" :
+                    is_cert_error(e2) ? "still a certificate error" : "other error");
         }
+        e = try_site(inet, i, SECURITY_FLAG_IGNORE_UNKNOWN_CA | SECURITY_FLAG_IGNORE_REVOCATION |
+                     SECURITY_FLAG_IGNORE_CERT_DATE_INVALID | SECURITY_FLAG_IGNORE_CERT_CN_INVALID |
+                     SECURITY_FLAG_IGNORE_WRONG_USAGE, 0);
+        logline("    ignoring all certificate checks: %s", e == 0 ? "OK" : "still fails");
     }
-    if (inet) InternetCloseHandle(inet);
-    else logline("[%s] InternetOpen failed (%lu)", a8(label), GetLastError());
+    InternetCloseHandle(inet);
 }
 
 static void run_child(const WCHAR* arg)
@@ -263,6 +353,11 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPWSTR cmdLine, int show)
     DeleteFile(g_log);
     SetCursor(LoadCursor(NULL, IDC_WAIT));
     logline("RootTest %s", VERSION);
+    {
+        SYSTEMTIME t;
+        GetLocalTime(&t);
+        logline("device date %04d-%02d-%02d (certificate dates are checked against this)", t.wYear, t.wMonth, t.wDay);
+    }
     check_sha256();
 
     st = open_root();
