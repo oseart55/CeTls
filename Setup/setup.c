@@ -211,7 +211,7 @@ static const char* cistr(const void* p)
 
 static const struct { const WCHAR* host; const WCHAR* path; const char* why; } SITES[] = {
     { L"www.howsmyssl.com", L"/a/check", "reports the TLS version used" },
-    { L"api.github.com", L"/zen", "needs TLS 1.2; its root (Sectigo R46) isn't on the device yet" },
+    { L"api.github.com", L"/zen", "needs TLS 1.2 and a current root (Sectigo R46)" },
     { L"raw.githubusercontent.com", L"/oseart55/MC55A-Apps/HEAD/README.md", "needs TLS 1.2" },
     { L"www.google.com", L"/", "" },
     { L"en.wikipedia.org", L"/wiki/Main_Page", "ECDSA certificate only, which CeTls doesn't support yet" },

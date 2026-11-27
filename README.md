@@ -131,6 +131,10 @@ already uses.
   Wikipedia has only an ECDSA certificate. 1.1.0 drops the experiments (the
   ROM and module dumps, certificate variants, per-check retries) and logs one
   line per connection unless asked for more (see **Log** below).
+  With the root update (73 of Mozilla's 74 RSA roots added; ISRG Root X1 was
+  already there from RootTest, and crypt32 verified every one, so SHA-384 and
+  SHA-512 signatures work) api.github.com works too: 4 of 5 sites. Only
+  Wikipedia fails, for its ECDSA-only certificate.
 
 ## CeTls itself
 
