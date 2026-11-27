@@ -1,5 +1,5 @@
 ; schannel.dll exports, with the ROM SChannel's ordinals (WinINet on CE imports some
-; of them by ordinal), mapped to CeTls's internal names.
+; of them by ordinal, and IsSSLServerName by name), mapped to CeTls's internal names.
 LIBRARY schannel
 EXPORTS
     AcceptSecurityContext=P_AcceptSecurityContext @1
@@ -17,7 +17,7 @@ EXPORTS
     InitSecurityInterfaceW=P_InitSecurityInterfaceW @13
     InitializeSecurityContextA=P_InitializeSecurityContextA @14
     InitializeSecurityContextW=P_InitializeSecurityContextW @15
-    CeTlsOrdinal16=P_Ordinal16 @16 NONAME
+    IsSSLServerName=P_IsSSLServerName @16
     MakeSignature=P_MakeSignature @17
     QueryContextAttributesA=P_QueryContextAttributesA @18
     QueryContextAttributesW=P_QueryContextAttributesW @19
@@ -27,16 +27,16 @@ EXPORTS
     QuerySecurityPackageInfoA=P_QuerySecurityPackageInfoA @23
     QuerySecurityPackageInfoW=P_QuerySecurityPackageInfoW @24
     RevertSecurityContext=P_NoContextOp @25
-    CeTlsOrdinal26=P_Ordinal26 @26 NONAME
+    SPReInit=P_SPReInit @26
     SealMessage=P_EncryptMessage @27
-    CeTlsOrdinal28=P_Ordinal28 @28 NONAME
+    SecurityPackageControl=P_SecurityPackageControl @28
     SslCrackCertificate=P_SslCrackCertificate @29
     SslEmptyCache=P_SslEmptyCache @30
     SslFreeCertificate=P_SslFreeCertificate @31
     SslGetDefaultIssuers=P_SslGetDefaultIssuers @32
     SslGetMaximumKeySize=P_SslGetMaximumKeySize @33
-    CeTlsOrdinal34=P_Ordinal34 @34 NONAME
-    CeTlsOrdinal35=P_Ordinal35 @35 NONAME
+    SslGetProtocols=P_SslGetProtocols @34
+    SslSetProtocols=P_SslSetProtocols @35
     UnsealMessage=P_DecryptMessage @36
     VerifySignature=P_VerifySignature @37
     EncryptMessage=P_EncryptMessage @38

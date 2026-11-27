@@ -40,8 +40,8 @@
 #include <wolfssl/error-ssl.h>
 #include <wolfssl/wolfcrypt/error-crypt.h>
 
-#define CETLS_VERSION 0x00010009          /* 1.0.9 */
-#define CETLS_VERSION_TEXT "1.0.9"
+#define CETLS_VERSION 0x0001000a          /* 1.0.10 */
+#define CETLS_VERSION_TEXT "1.0.10"
 
 #define CRED_MAGIC 0x43544c43             /* 'CTLC' */
 #define CTX_MAGIC  0x43544c58             /* 'CTLX' */
@@ -77,7 +77,7 @@
 static const char PACKAGE_A[] = "Microsoft Unified Security Protocol Provider";
 static const WCHAR PACKAGE_W[] = L"Microsoft Unified Security Protocol Provider";
 static const char COMMENT_A[] = "CeTls " CETLS_VERSION_TEXT " (wolfSSL)";
-static const WCHAR COMMENT_W[] = L"CeTls " L"1.0.9" L" (wolfSSL)";
+static const WCHAR COMMENT_W[] = L"CeTls " L"1.0.10" L" (wolfSSL)";
 
 /* RSA-authenticated suites only (see user_settings.h), strongest first; static
  * RSA and CBC last, for old servers. */
@@ -1431,12 +1431,34 @@ void WINAPI P_SslFreeCertificate(X509Certificate* x)
     LocalFree(x);
 }
 
-/* ROM ordinals whose names aren't known (16, 26, 28, 34, 35): logged if called. */
-DWORD WINAPI P_Ordinal16(void) { logline("ROM ordinal 16 called (unknown; returned 0)"); return 0; }
-DWORD WINAPI P_Ordinal26(void) { logline("ROM ordinal 26 called (unknown; returned 0)"); return 0; }
-DWORD WINAPI P_Ordinal28(void) { logline("ROM ordinal 28 called (unknown; returned 0)"); return 0; }
-DWORD WINAPI P_Ordinal34(void) { logline("ROM ordinal 34 called (unknown; returned 0)"); return 0; }
-DWORD WINAPI P_Ordinal35(void) { logline("ROM ordinal 35 called (unknown; returned 0)"); return 0; }
+/* IsSSLServerName (ROM ordinal 16): does the certificate cover this host name?
+ * WinINet asks schannel.dll for it by name and, without it, reports every
+ * certificate as "name doesn't match". The ROM checks the subjectAltName DNS
+ * names, or the subject CN when there are none; so does this (RFC 6125
+ * wildcards: "*.example.com" covers one label). */
+BOOL WINAPI P_IsSSLServerName(PCCERT_CONTEXT cc, const WCHAR* name)
+{
+#ifdef CETLS_HOST_TEST
+    (void)cc; (void)name;
+    return FALSE;
+#else
+    char host[256];
+    BOOL ok;
+    if (cc == NULL || cc->pCertInfo == NULL || name == NULL) return FALSE;
+    host[0] = 0;
+    WideCharToMultiByte(CP_ACP, 0, name, -1, host, sizeof(host), NULL, NULL);
+    host[sizeof(host) - 1] = 0;
+    ok = host[0] && cert_covers(cc, host);
+    logline("call: IsSSLServerName(%s) -> %s", host, ok ? "the certificate covers it" : "not covered");
+    return ok;
+#endif
+}
+
+/* The other ROM-only exports. Nothing is known to call them: logged if called. */
+DWORD WINAPI P_SPReInit(void) { logline("call: SPReInit (returned 0)"); return 0; }
+DWORD WINAPI P_SecurityPackageControl(void) { logline("call: SecurityPackageControl (returned 0)"); return 0; }
+DWORD WINAPI P_SslGetProtocols(void) { logline("call: SslGetProtocols (returned 0)"); return 0; }
+DWORD WINAPI P_SslSetProtocols(void) { logline("call: SslSetProtocols (returned 0)"); return 0; }
 DWORD WINAPI P_SslGetMaximumKeySize(DWORD a) { (void)a; if (first(27)) logline("call: SslGetMaximumKeySize"); return 256; }
 BOOL WINAPI P_SslGetDefaultIssuers(void* a, DWORD* b) { (void)a; if (first(28)) logline("call: SslGetDefaultIssuers"); if (b) *b = 0; return FALSE; }
 BOOL WINAPI P_SslEmptyCache(void) { if (first(29)) logline("call: SslEmptyCache"); return TRUE; }

@@ -119,6 +119,13 @@ already uses.
   `CeTls-dump.txt` and `CeTls-*.bin` next to the exe, to read WinINet's own
   check offline. These are Microsoft's code from the device: keep them out
   of public repositories (they are in `.gitignore`).
+  The dump answered it: the ROM's five unnamed ordinals are 16
+  `IsSSLServerName`, 26 `SPReInit`, 28 `SecurityPackageControl`, 34
+  `SslGetProtocols` and 35 `SslSetProtocols`. `IsSSLServerName(cert, host)`
+  is the ROM's name match, and WinINet looks it up by name; CeTls exported
+  ordinal 16 without a name, so WinINet found nothing and failed every name.
+  1.0.10 implements it (subjectAltName DNS names, else the CN; RFC 6125
+  wildcards) and exports all five by name.
 
 ## CeTls itself
 
