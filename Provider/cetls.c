@@ -1,0 +1,1006 @@
+/* cetls.c - CeTls: a schannel.dll for Windows CE / Windows Mobile backed by wolfSSL.
+ *
+ * Copyright (C) 2026 the CeTls authors. GPLv3 (see LICENSE). wolfSSL is GPLv3.
+ *
+ * Installed as \Windows\schannel.dll, where it stands in for the ROM SChannel
+ * (a RAM file in \Windows shadows a ROM module of the same name). It answers
+ * the SSPI calls WinINet makes (logged by SchShadow 1.1):
+ *
+ *   InitSecurityInterfaceA/W, EnumerateSecurityPackagesA/W, QuerySecurityPackageInfoA/W,
+ *   AcquireCredentialsHandleA/W, InitializeSecurityContextA/W (client handshake),
+ *   EncryptMessage/DecryptMessage (= SealMessage/UnsealMessage), QueryContextAttributesA/W,
+ *   ApplyControlToken (shutdown), DeleteSecurityContext, FreeCredentialsHandle, FreeContextBuffer.
+ *
+ * What it changes for callers: TLS 1.2 (AES-GCM, ChaCha20, ECDHE) and SNI, with
+ * TLS 1.0 / 1.1 kept as a fallback. What it keeps: WinINet asks for manual
+ * certificate validation, so - like the ROM SChannel - this DLL doesn't decide
+ * trust. It hands the server's whole chain to the caller (REMOTE_CERT_CONTEXT),
+ * and WinINet checks it against the device's ROOT store as before.
+ *
+ * Data is handed to wolfSSL in whole TLS records only, so the incomplete-message
+ * and extra-data answers are exactly SChannel's: nothing is ever consumed twice.
+ *
+ * Log (connection summaries and errors; never data): the path in
+ * HKLM\Software\CeTls "Log", if set.
+ */
+#ifdef CETLS_HOST_TEST
+#include "hosttest.h"           /* desktop test build: see Provider/test */
+#else
+#define SECURITY_WIN32
+#include <windows.h>
+#include <wincrypt.h>
+#include <sspi.h>
+#include <schnlsp.h>
+#endif
+#include <stdio.h>
+#include <string.h>
+
+#include <wolfssl/wolfcrypt/settings.h>
+#include <wolfssl/ssl.h>
+#include <wolfssl/error-ssl.h>
+#include <wolfssl/wolfcrypt/error-crypt.h>
+
+#define CETLS_VERSION 0x00010000          /* 1.0.0 */
+#define CETLS_VERSION_TEXT "1.0.0"
+
+#define CRED_MAGIC 0x43544c43             /* 'CTLC' */
+#define CTX_MAGIC  0x43544c58             /* 'CTLX' */
+
+#ifndef SP_PROT_TLS1_1_CLIENT
+#define SP_PROT_TLS1_1_CLIENT 0x00000200
+#endif
+#ifndef SP_PROT_TLS1_2_CLIENT
+#define SP_PROT_TLS1_2_CLIENT 0x00000800
+#endif
+#ifndef SEC_E_INVALID_PARAMETER
+#define SEC_E_INVALID_PARAMETER ((SECURITY_STATUS)0x8009035D)
+#endif
+#ifndef SEC_E_NO_CREDENTIALS
+#define SEC_E_NO_CREDENTIALS ((SECURITY_STATUS)0x8009030E)
+#endif
+#ifndef SECBUFFER_ATTRMASK
+#define SECBUFFER_ATTRMASK 0xF0000000
+#endif
+#ifndef SECPKG_ATTR_SUPPORTED_PROTOCOLS
+#define SECPKG_ATTR_SUPPORTED_PROTOCOLS 0x58
+#endif
+
+/* Header and trailer room we ask callers for (STREAM_SIZES). Every record
+ * wolfSSL writes is at least data + 21 bytes (TLS 1.2 ChaCha20) and at most
+ * data + 57 (TLS 1.2 AES-CBC with SHA-1 MAC and full padding), so a 21-byte
+ * header and a 64-byte trailer always hold it. */
+#define STREAM_HEADER  21
+#define STREAM_TRAILER 64
+#define MAX_MESSAGE    16384
+#define MAX_PLAIN      (16384 + 2048)
+
+static const char PACKAGE_A[] = "Microsoft Unified Security Protocol Provider";
+static const WCHAR PACKAGE_W[] = L"Microsoft Unified Security Protocol Provider";
+static const char COMMENT_A[] = "CeTls " CETLS_VERSION_TEXT " (wolfSSL)";
+static const WCHAR COMMENT_W[] = L"CeTls " L"1.0.0" L" (wolfSSL)";
+
+/* RSA-authenticated suites only (see user_settings.h), strongest first; static
+ * RSA and CBC last, for old servers. */
+static const char CIPHERS[] =
+    "ECDHE-RSA-AES128-GCM-SHA256:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-RSA-CHACHA20-POLY1305:"
+    "ECDHE-RSA-AES128-SHA256:ECDHE-RSA-AES256-SHA384:ECDHE-RSA-AES128-SHA:ECDHE-RSA-AES256-SHA:"
+    "AES128-GCM-SHA256:AES256-GCM-SHA384:AES128-SHA256:AES256-SHA256:AES128-SHA:AES256-SHA";
+
+typedef struct {
+    DWORD magic;
+    DWORD protocols, flags;
+} Cred;
+
+typedef struct {
+    DWORD magic;
+    WOLFSSL* ssl;
+    char host[256];
+    int open;                 /* handshake done */
+    int shutdown;             /* ApplyControlToken(SCHANNEL_SHUTDOWN) seen */
+    int sentClose;            /* our close_notify has been handed out */
+    int closed;               /* no more data either way */
+    /* the current call's input (whole records only) and output */
+    const BYTE* in;
+    DWORD inLen, inPos;
+    BYTE* out;
+    DWORD outLen, outCap;
+    BYTE* plain;              /* MAX_PLAIN scratch for DecryptMessage */
+    DWORD started;            /* GetTickCount at the first call */
+} Ctx;
+
+static CRITICAL_SECTION g_lock;
+static WOLFSSL_CTX* g_ctx;
+static int g_inited;
+static WCHAR g_log[MAX_PATH];
+static char g_proc[40];
+
+/* ---- log ------------------------------------------------------------------- */
+
+static void logline(const char* fmt, ...)
+{
+    char line[600];
+    int n, m;
+    va_list ap;
+    SYSTEMTIME t;
+    HANDLE f, mx;
+    DWORD w;
+#ifdef CETLS_HOST_TEST
+    va_start(ap, fmt); fputs("cetls: ", stderr); vfprintf(stderr, fmt, ap); fputs("\n", stderr); va_end(ap);
+    (void)line; (void)n; (void)m; (void)t; (void)f; (void)mx; (void)w;
+    return;
+#endif
+    if (g_log[0] == 0) return;
+    GetLocalTime(&t);
+    n = _snprintf(line, sizeof(line) - 3, "%04d-%02d-%02d %02d:%02d:%02d %-12s ", t.wYear, t.wMonth, t.wDay,
+                  t.wHour, t.wMinute, t.wSecond, g_proc);
+    if (n < 0) n = 0;
+    va_start(ap, fmt);
+    m = _vsnprintf(line + n, sizeof(line) - 3 - n, fmt, ap);
+    va_end(ap);
+    n = m < 0 ? (int)sizeof(line) - 3 : n + m;
+    line[n++] = '\r';
+    line[n++] = '\n';
+    mx = CreateMutex(NULL, FALSE, L"CeTls.Log");
+    if (mx) WaitForSingleObject(mx, 2000);
+    f = CreateFile(g_log, GENERIC_WRITE, FILE_SHARE_READ, NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (f != INVALID_HANDLE_VALUE) {
+        DWORD size = GetFileSize(f, NULL);
+        if (size != 0xFFFFFFFF && size > 256 * 1024) {      /* keep it small: start again */
+            SetFilePointer(f, 0, NULL, FILE_BEGIN);
+            SetEndOfFile(f);
+        }
+        SetFilePointer(f, 0, NULL, FILE_END);
+        WriteFile(f, line, n, &w, NULL);
+        CloseHandle(f);
+    }
+    if (mx) { ReleaseMutex(mx); CloseHandle(mx); }
+}
+
+static void read_settings(void)
+{
+    HKEY k;
+    DWORD type, len = sizeof(g_log);
+    g_log[0] = 0;
+    if (RegOpenKeyEx(HKEY_LOCAL_MACHINE, L"Software\\CeTls", 0, 0, &k) == ERROR_SUCCESS) {
+        if (RegQueryValueEx(k, L"Log", NULL, &type, (BYTE*)g_log, &len) != ERROR_SUCCESS || type != REG_SZ)
+            g_log[0] = 0;
+        g_log[MAX_PATH - 1] = 0;
+        RegCloseKey(k);
+    }
+}
+
+/* ---- wolfSSL setup ---------------------------------------------------------- */
+
+static int recv_cb(WOLFSSL* ssl, char* buf, int sz, void* arg)
+{
+    Ctx* c = (Ctx*)arg;
+    DWORD n;
+    (void)ssl;
+    if (c->inPos >= c->inLen) return WOLFSSL_CBIO_ERR_WANT_READ;
+    n = c->inLen - c->inPos;
+    if (n > (DWORD)sz) n = (DWORD)sz;
+    memcpy(buf, c->in + c->inPos, n);
+    c->inPos += n;
+    return (int)n;
+}
+
+static int send_cb(WOLFSSL* ssl, char* buf, int sz, void* arg)
+{
+    Ctx* c = (Ctx*)arg;
+    (void)ssl;
+    if (c->outLen + (DWORD)sz > c->outCap) {
+        DWORD cap = c->outCap ? c->outCap : 4096;
+        BYTE* p;
+        while (cap < c->outLen + (DWORD)sz) cap *= 2;
+        p = (BYTE*)realloc(c->out, cap);
+        if (p == NULL) return WOLFSSL_CBIO_ERR_GENERAL;
+        c->out = p;
+        c->outCap = cap;
+    }
+    memcpy(c->out + c->outLen, buf, sz);
+    c->outLen += sz;
+    return sz;
+}
+
+static int init_wolfssl(void)
+{
+    int ok;
+    EnterCriticalSection(&g_lock);
+    if (!g_inited) {
+        g_inited = 1;
+        if (wolfSSL_Init() == WOLFSSL_SUCCESS) {
+            g_ctx = wolfSSL_CTX_new(wolfSSLv23_client_method());
+            if (g_ctx) {
+                wolfSSL_CTX_set_verify(g_ctx, WOLFSSL_VERIFY_NONE, NULL);   /* the caller validates (manual validation) */
+                if (wolfSSL_CTX_SetMinVersion(g_ctx, WOLFSSL_TLSV1) != WOLFSSL_SUCCESS)
+                    logline("allowing TLS 1.0 failed - TLS 1.1 and 1.2 only");
+                if (wolfSSL_CTX_set_cipher_list(g_ctx, CIPHERS) != WOLFSSL_SUCCESS)
+                    logline("setting the cipher list failed - using wolfSSL's defaults");
+                wolfSSL_CTX_SetIORecv(g_ctx, recv_cb);
+                wolfSSL_CTX_SetIOSend(g_ctx, send_cb);
+            } else
+                logline("wolfSSL_CTX_new failed");
+        } else
+            logline("wolfSSL_Init failed");
+    }
+    ok = g_ctx != NULL;
+    LeaveCriticalSection(&g_lock);
+    return ok;
+}
+
+/* ---- handles ---------------------------------------------------------------- */
+
+static Cred* get_cred(PCredHandle h)
+{
+    Cred* c;
+    if (h == NULL || h->dwUpper != CRED_MAGIC || h->dwLower == 0) return NULL;
+    c = (Cred*)h->dwLower;
+    return c->magic == CRED_MAGIC ? c : NULL;
+}
+
+static Ctx* get_ctx(PCtxtHandle h)
+{
+    Ctx* c;
+    if (h == NULL || h->dwUpper != CTX_MAGIC || h->dwLower == 0) return NULL;
+    c = (Ctx*)h->dwLower;
+    return c->magic == CTX_MAGIC ? c : NULL;
+}
+
+static void free_ctx(Ctx* c)
+{
+    if (c == NULL) return;
+    if (c->ssl) wolfSSL_free(c->ssl);
+    free(c->out);
+    free(c->plain);
+    c->magic = 0;
+    free(c);
+}
+
+/* ---- buffers ---------------------------------------------------------------- */
+
+static PSecBuffer find_buf(PSecBufferDesc d, unsigned long type)
+{
+    unsigned long i;
+    if (d == NULL || d->pBuffers == NULL) return NULL;
+    for (i = 0; i < d->cBuffers; i++)
+        if ((d->pBuffers[i].BufferType & ~SECBUFFER_ATTRMASK) == type) return &d->pBuffers[i];
+    return NULL;
+}
+
+/* Length of the whole TLS records at the start of p[0..n). *need gets how many
+ * more bytes the next (incomplete) record needs. Returns -1 for data that isn't TLS. */
+static long whole_records(const BYTE* p, DWORD n, DWORD* need)
+{
+    DWORD off = 0;
+    *need = 0;
+    while (n - off >= 5) {
+        DWORD len = ((DWORD)p[off + 3] << 8) | p[off + 4];
+        if (p[off] < 20 || p[off] > 24 || p[off + 1] != 3) return -1;
+        if (off + 5 + len > n) { *need = off + 5 + len - n; return (long)off; }
+        off += 5 + len;
+    }
+    if (n - off > 0) *need = 5 - (n - off);
+    return (long)off;
+}
+
+/* SChannel answers: unused input goes back as SECBUFFER_EXTRA in the second buffer. */
+static void set_extra(PSecBufferDesc in, DWORD extra)
+{
+    if (in == NULL || in->cBuffers < 2 || in->pBuffers == NULL) return;
+    if (extra) {
+        in->pBuffers[1].BufferType = SECBUFFER_EXTRA;
+        in->pBuffers[1].cbBuffer = extra;
+    } else if ((in->pBuffers[1].BufferType & ~SECBUFFER_ATTRMASK) == SECBUFFER_EXTRA)
+        in->pBuffers[1].BufferType = SECBUFFER_EMPTY;
+}
+
+static void set_missing(PSecBufferDesc d, int start, DWORD need)
+{
+    unsigned long i;
+    if (d == NULL || d->pBuffers == NULL) return;
+    for (i = start; i < d->cBuffers; i++)
+        if ((d->pBuffers[i].BufferType & ~SECBUFFER_ATTRMASK) == SECBUFFER_EMPTY) {
+            d->pBuffers[i].BufferType = SECBUFFER_MISSING;
+            d->pBuffers[i].cbBuffer = need;
+            return;
+        }
+}
+
+/* Hand c->out to the caller's token buffer. */
+static SECURITY_STATUS give_token(Ctx* c, PSecBufferDesc out, unsigned long req)
+{
+    PSecBuffer tok = find_buf(out, SECBUFFER_TOKEN);
+    if (tok == NULL) return c->outLen ? SEC_E_INVALID_TOKEN : SEC_E_OK;
+    if (req & ISC_REQ_ALLOCATE_MEMORY) {
+        tok->pvBuffer = NULL;
+        tok->cbBuffer = 0;
+        if (c->outLen) {
+            tok->pvBuffer = LocalAlloc(LMEM_FIXED, c->outLen);
+            if (tok->pvBuffer == NULL) return SEC_E_INSUFFICIENT_MEMORY;
+            memcpy(tok->pvBuffer, c->out, c->outLen);
+            tok->cbBuffer = c->outLen;
+        }
+    } else {
+        if (c->outLen > tok->cbBuffer) return SEC_E_BUFFER_TOO_SMALL;
+        if (c->outLen) memcpy(tok->pvBuffer, c->out, c->outLen);
+        tok->cbBuffer = c->outLen;
+    }
+    c->outLen = 0;
+    return SEC_E_OK;
+}
+
+static SECURITY_STATUS map_error(int err)
+{
+    switch (err) {
+    case MATCH_SUITE_ERROR: case VERSION_ERROR: return SEC_E_ALGORITHM_MISMATCH;
+    case MEMORY_E: return SEC_E_INSUFFICIENT_MEMORY;
+    case VERIFY_MAC_ERROR: case DECRYPT_ERROR: return SEC_E_DECRYPT_FAILURE;
+    case FATAL_ERROR: return SEC_E_ILLEGAL_MESSAGE;     /* the server sent a fatal alert */
+    default: return SEC_E_ILLEGAL_MESSAGE;
+    }
+}
+
+static const char* err_text(int err)
+{
+    static char b[96];
+    wolfSSL_ERR_error_string_n((unsigned long)err, b, sizeof(b));
+    return b;
+}
+
+/* ---- packages ----------------------------------------------------------------- */
+
+typedef struct { unsigned long fCapabilities; unsigned short wVersion, wRPCID; unsigned long cbMaxToken;
+                 char* Name; char* Comment; } PkgA;
+
+static void* make_pkg(int wide)
+{
+    BYTE* p;
+    size_t nameSz = wide ? sizeof(PACKAGE_W) : sizeof(PACKAGE_A);
+    size_t comSz = wide ? sizeof(COMMENT_W) : sizeof(COMMENT_A);
+    PkgA* info;
+    p = (BYTE*)LocalAlloc(LPTR, sizeof(PkgA) + nameSz + comSz);
+    if (p == NULL) return NULL;
+    info = (PkgA*)p;                                   /* same layout as SecPkgInfoW */
+    info->fCapabilities = 0x000005b3;                  /* what the ROM SChannel reports */
+    info->wVersion = 1;
+    info->wRPCID = 14;
+    info->cbMaxToken = 32768;
+    info->Name = (char*)(p + sizeof(PkgA));
+    memcpy(info->Name, wide ? (const void*)PACKAGE_W : (const void*)PACKAGE_A, nameSz);
+    info->Comment = (char*)(p + sizeof(PkgA) + nameSz);
+    memcpy(info->Comment, wide ? (const void*)COMMENT_W : (const void*)COMMENT_A, comSz);
+    return info;
+}
+
+SECURITY_STATUS SEC_ENTRY P_EnumerateSecurityPackagesA(unsigned long* count, void** pkgs)
+{
+    if (count) *count = 1;
+    if (pkgs) *pkgs = make_pkg(0);
+    return SEC_E_OK;
+}
+
+SECURITY_STATUS SEC_ENTRY P_EnumerateSecurityPackagesW(unsigned long* count, void** pkgs)
+{
+    if (count) *count = 1;
+    if (pkgs) *pkgs = make_pkg(1);
+    return SEC_E_OK;
+}
+
+SECURITY_STATUS SEC_ENTRY P_QuerySecurityPackageInfoA(char* name, void** pkg)
+{
+    (void)name;
+    if (pkg) *pkg = make_pkg(0);
+    return SEC_E_OK;
+}
+
+SECURITY_STATUS SEC_ENTRY P_QuerySecurityPackageInfoW(WCHAR* name, void** pkg)
+{
+    (void)name;
+    if (pkg) *pkg = make_pkg(1);
+    return SEC_E_OK;
+}
+
+SECURITY_STATUS SEC_ENTRY P_FreeContextBuffer(void* p)
+{
+    if (p) LocalFree(p);
+    return SEC_E_OK;
+}
+
+/* ---- credentials -------------------------------------------------------------- */
+
+static SECURITY_STATUS acquire(unsigned long use, void* authData, PCredHandle cred, PTimeStamp expiry)
+{
+    Cred* c;
+    if (cred == NULL) return SEC_E_INVALID_PARAMETER;
+    if (!(use & SECPKG_CRED_OUTBOUND)) {
+        logline("AcquireCredentialsHandle: server use (0x%lx) isn't supported", use);
+        return SEC_E_UNSUPPORTED_FUNCTION;
+    }
+    c = (Cred*)calloc(1, sizeof(Cred));
+    if (c == NULL) return SEC_E_INSUFFICIENT_MEMORY;
+    c->magic = CRED_MAGIC;
+    if (authData) {
+        SCHANNEL_CRED* sc = (SCHANNEL_CRED*)authData;
+        c->protocols = sc->grbitEnabledProtocols;
+        c->flags = sc->dwFlags;
+        if (sc->cCreds) logline("AcquireCredentialsHandle: %lu client certificate(s) ignored", sc->cCreds);
+    }
+    cred->dwLower = (ULONG_PTR)c;
+    cred->dwUpper = CRED_MAGIC;
+    if (expiry) { expiry->LowPart = 0xffffffff; expiry->HighPart = 0x7fffffff; }
+    return SEC_E_OK;
+}
+
+SECURITY_STATUS SEC_ENTRY P_AcquireCredentialsHandleA(char* principal, char* package, unsigned long use, void* logonId,
+                                                       void* authData, void* getKey, void* getKeyArg,
+                                                       PCredHandle cred, PTimeStamp expiry)
+{
+    (void)principal; (void)package; (void)logonId; (void)getKey; (void)getKeyArg;
+    return acquire(use, authData, cred, expiry);
+}
+
+SECURITY_STATUS SEC_ENTRY P_AcquireCredentialsHandleW(WCHAR* principal, WCHAR* package, unsigned long use, void* logonId,
+                                                       void* authData, void* getKey, void* getKeyArg,
+                                                       PCredHandle cred, PTimeStamp expiry)
+{
+    (void)principal; (void)package; (void)logonId; (void)getKey; (void)getKeyArg;
+    return acquire(use, authData, cred, expiry);
+}
+
+SECURITY_STATUS SEC_ENTRY P_FreeCredentialsHandle(PCredHandle h)
+{
+    Cred* c = get_cred(h);
+    if (c == NULL) return SEC_E_INVALID_HANDLE;
+    c->magic = 0;
+    free(c);
+    h->dwLower = h->dwUpper = 0;
+    return SEC_E_OK;
+}
+
+typedef struct { DWORD dwMinimumCipherStrength, dwMaximumCipherStrength; } CipherStrengths;
+typedef struct { DWORD grbitProtocol; } SupportedProtocols;
+
+static SECURITY_STATUS query_cred(PCredHandle h, unsigned long attr, void* buf)
+{
+    if (get_cred(h) == NULL) return SEC_E_INVALID_HANDLE;
+    if (buf == NULL) return SEC_E_INVALID_PARAMETER;
+    switch (attr) {
+    case SECPKG_ATTR_CIPHER_STRENGTHS:
+        ((CipherStrengths*)buf)->dwMinimumCipherStrength = 128;
+        ((CipherStrengths*)buf)->dwMaximumCipherStrength = 256;
+        return SEC_E_OK;
+    case SECPKG_ATTR_SUPPORTED_PROTOCOLS:
+        ((SupportedProtocols*)buf)->grbitProtocol = SP_PROT_TLS1_CLIENT | SP_PROT_TLS1_1_CLIENT | SP_PROT_TLS1_2_CLIENT;
+        return SEC_E_OK;
+    }
+    logline("QueryCredentialsAttributes(%lu): not supported", attr);
+    return SEC_E_UNSUPPORTED_FUNCTION;
+}
+
+SECURITY_STATUS SEC_ENTRY P_QueryCredentialsAttributesA(PCredHandle h, unsigned long attr, void* buf)
+{
+    return query_cred(h, attr, buf);
+}
+
+SECURITY_STATUS SEC_ENTRY P_QueryCredentialsAttributesW(PCredHandle h, unsigned long attr, void* buf)
+{
+    return query_cred(h, attr, buf);
+}
+
+/* ---- the handshake ------------------------------------------------------------- */
+
+static int is_ip_literal(const char* h)
+{
+    int digits = 0;
+    if (strchr(h, ':')) return 1;                          /* IPv6 */
+    for (; *h; h++) {
+        if (*h >= '0' && *h <= '9') digits++;
+        else if (*h != '.') return 0;
+    }
+    return digits > 0;
+}
+
+static SECURITY_STATUS shutdown_token(Ctx* c, PSecBufferDesc out, unsigned long req, unsigned long* attrs)
+{
+    SECURITY_STATUS s;
+    c->in = NULL;
+    c->inLen = c->inPos = 0;
+    c->outLen = 0;
+    wolfSSL_shutdown(c->ssl);                               /* writes close_notify */
+    s = give_token(c, out, req);
+    c->sentClose = 1;
+    c->closed = 1;
+    if (attrs) *attrs = ISC_RET_CONFIDENTIALITY | ISC_RET_REPLAY_DETECT | ISC_RET_SEQUENCE_DETECT | ISC_RET_STREAM |
+                        ((req & ISC_REQ_ALLOCATE_MEMORY) ? ISC_RET_ALLOCATED_MEMORY : 0);
+    return s;
+}
+
+static SECURITY_STATUS isc(PCredHandle cred, PCtxtHandle ctx, const char* target, unsigned long req,
+                           PSecBufferDesc in, PCtxtHandle newCtx, PSecBufferDesc out, unsigned long* attrs,
+                           PTimeStamp expiry)
+{
+    Ctx* c = NULL;
+    PSecBuffer tok = NULL;
+    DWORD need = 0, extra = 0;
+    long whole = 0;
+    int ret, err;
+    SECURITY_STATUS s;
+
+    if (attrs) *attrs = 0;
+    if (expiry) { expiry->LowPart = 0xffffffff; expiry->HighPart = 0x7fffffff; }
+
+    if (ctx != NULL) {
+        c = get_ctx(ctx);
+        if (c == NULL) return SEC_E_INVALID_HANDLE;
+    } else {
+        if (get_cred(cred) == NULL) return SEC_E_INVALID_HANDLE;
+        if (!init_wolfssl()) return SEC_E_INTERNAL_ERROR;
+        c = (Ctx*)calloc(1, sizeof(Ctx));
+        if (c == NULL) return SEC_E_INSUFFICIENT_MEMORY;
+        c->magic = CTX_MAGIC;
+        c->started = GetTickCount();
+        c->ssl = wolfSSL_new(g_ctx);
+        if (c->ssl == NULL) { logline("wolfSSL_new failed"); free_ctx(c); return SEC_E_INSUFFICIENT_MEMORY; }
+        wolfSSL_SetIOReadCtx(c->ssl, c);
+        wolfSSL_SetIOWriteCtx(c->ssl, c);
+        if (target && target[0]) {
+            strncpy(c->host, target, sizeof(c->host) - 1);
+            if (!is_ip_literal(c->host))
+                wolfSSL_UseSNI(c->ssl, WOLFSSL_SNI_HOST_NAME, c->host, (unsigned short)strlen(c->host));
+        }
+        if (newCtx) { newCtx->dwLower = (ULONG_PTR)c; newCtx->dwUpper = CTX_MAGIC; }
+    }
+
+    /* After a shutdown request, hand out our close_notify, even when the
+     * server has already closed (as SChannel does). */
+    if (c->shutdown && !c->sentClose) return shutdown_token(c, out, req, attrs);
+    if (c->closed) return SEC_E_CONTEXT_EXPIRED;
+    if (c->open) {
+        /* A server asking to renegotiate: not supported (wolfSSL has no
+         * renegotiation in this build). */
+        logline("%s: renegotiation isn't supported", c->host);
+        return SEC_E_UNSUPPORTED_FUNCTION;
+    }
+
+    c->in = NULL;
+    c->inLen = c->inPos = 0;
+    c->outLen = 0;
+    tok = find_buf(in, SECBUFFER_TOKEN);
+    if (ctx != NULL && tok && tok->cbBuffer) {
+        whole = whole_records((const BYTE*)tok->pvBuffer, tok->cbBuffer, &need);
+        if (whole < 0) {
+            logline("%s: the server's reply isn't TLS", c->host);
+            return SEC_E_ILLEGAL_MESSAGE;
+        }
+        if (whole == 0) {
+            set_missing(in, 1, need);
+            return SEC_E_INCOMPLETE_MESSAGE;
+        }
+        c->in = (const BYTE*)tok->pvBuffer;
+        c->inLen = (DWORD)whole;
+    } else if (ctx != NULL) {
+        return SEC_E_INCOMPLETE_MESSAGE;
+    }
+
+    ret = wolfSSL_connect(c->ssl);
+    err = ret == WOLFSSL_SUCCESS ? 0 : wolfSSL_get_error(c->ssl, ret);
+    if (tok && ctx != NULL) extra = tok->cbBuffer - c->inPos;
+
+    if (ret == WOLFSSL_SUCCESS || err == WOLFSSL_ERROR_WANT_READ || err == WOLFSSL_ERROR_WANT_WRITE) {
+        s = give_token(c, out, req);
+        if (s != SEC_E_OK) return s;
+        set_extra(in, extra);
+        if (attrs) *attrs = ISC_RET_CONFIDENTIALITY | ISC_RET_REPLAY_DETECT | ISC_RET_SEQUENCE_DETECT | ISC_RET_STREAM |
+                            ((req & ISC_REQ_ALLOCATE_MEMORY) ? ISC_RET_ALLOCATED_MEMORY : 0);
+        if (ret == WOLFSSL_SUCCESS) {
+            c->open = 1;
+            logline("%s: %s %s (%lu ms)", c->host[0] ? c->host : "?", wolfSSL_get_version(c->ssl),
+                    wolfSSL_get_cipher_name(c->ssl), GetTickCount() - c->started);
+            return SEC_E_OK;
+        }
+        return SEC_I_CONTINUE_NEEDED;
+    }
+
+    logline("%s: handshake failed: %d %s", c->host[0] ? c->host : "?", err, err_text(err));
+    s = map_error(err);
+    /* The alert wolfSSL wrote is dropped; the caller closes the connection. */
+    c->outLen = 0;
+    return s;
+}
+
+SECURITY_STATUS SEC_ENTRY P_InitializeSecurityContextA(PCredHandle cred, PCtxtHandle ctx, char* target, unsigned long req,
+                                                        unsigned long r1, unsigned long rep, PSecBufferDesc in,
+                                                        unsigned long r2, PCtxtHandle newCtx, PSecBufferDesc out,
+                                                        unsigned long* attrs, PTimeStamp expiry)
+{
+    (void)r1; (void)rep; (void)r2;
+    return isc(cred, ctx, target, req, in, newCtx, out, attrs, expiry);
+}
+
+SECURITY_STATUS SEC_ENTRY P_InitializeSecurityContextW(PCredHandle cred, PCtxtHandle ctx, WCHAR* target, unsigned long req,
+                                                        unsigned long r1, unsigned long rep, PSecBufferDesc in,
+                                                        unsigned long r2, PCtxtHandle newCtx, PSecBufferDesc out,
+                                                        unsigned long* attrs, PTimeStamp expiry)
+{
+    char t[256];
+    (void)r1; (void)rep; (void)r2;
+    t[0] = 0;
+    if (target) WideCharToMultiByte(CP_ACP, 0, target, -1, t, sizeof(t), NULL, NULL);
+    t[sizeof(t) - 1] = 0;
+    return isc(cred, ctx, t, req, in, newCtx, out, attrs, expiry);
+}
+
+SECURITY_STATUS SEC_ENTRY P_AcceptSecurityContext(PCredHandle a, PCtxtHandle b, PSecBufferDesc c, unsigned long d,
+                                                   unsigned long e, PCtxtHandle f, PSecBufferDesc g, unsigned long* h,
+                                                   PTimeStamp i)
+{
+    (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)g; (void)h; (void)i;
+    logline("AcceptSecurityContext: server side isn't supported");
+    return SEC_E_UNSUPPORTED_FUNCTION;
+}
+
+SECURITY_STATUS SEC_ENTRY P_ApplyControlToken(PCtxtHandle h, PSecBufferDesc in)
+{
+    Ctx* c = get_ctx(h);
+    PSecBuffer tok = find_buf(in, SECBUFFER_TOKEN);
+    if (c == NULL) return SEC_E_INVALID_HANDLE;
+    if (tok && tok->cbBuffer >= sizeof(DWORD) && *(DWORD*)tok->pvBuffer == SCHANNEL_SHUTDOWN) {
+        c->shutdown = 1;
+        return SEC_E_OK;
+    }
+    return SEC_E_UNSUPPORTED_FUNCTION;
+}
+
+SECURITY_STATUS SEC_ENTRY P_DeleteSecurityContext(PCtxtHandle h)
+{
+    Ctx* c = get_ctx(h);
+    if (c == NULL) return SEC_E_INVALID_HANDLE;
+    free_ctx(c);
+    h->dwLower = h->dwUpper = 0;
+    return SEC_E_OK;
+}
+
+SECURITY_STATUS SEC_ENTRY P_CompleteAuthToken(PCtxtHandle h, PSecBufferDesc d)
+{
+    (void)h; (void)d;
+    return SEC_E_UNSUPPORTED_FUNCTION;
+}
+
+SECURITY_STATUS SEC_ENTRY P_NoContextOp(PCtxtHandle h)
+{
+    (void)h;
+    return SEC_E_UNSUPPORTED_FUNCTION;
+}
+
+SECURITY_STATUS SEC_ENTRY P_QuerySecurityContextToken(PCtxtHandle h, void** token)
+{
+    (void)h;
+    if (token) *token = NULL;
+    return SEC_E_UNSUPPORTED_FUNCTION;
+}
+
+/* ---- data ----------------------------------------------------------------------- */
+
+SECURITY_STATUS SEC_ENTRY P_EncryptMessage(PCtxtHandle h, unsigned long qop, PSecBufferDesc d, unsigned long seq)
+{
+    Ctx* c = get_ctx(h);
+    PSecBuffer hdr, data, trl;
+    DWORD capH, capD, capT, total, hl, tl;
+    int ret;
+    (void)qop; (void)seq;
+    if (c == NULL) return SEC_E_INVALID_HANDLE;
+    if (!c->open || c->closed) return SEC_E_CONTEXT_EXPIRED;
+    hdr = find_buf(d, SECBUFFER_STREAM_HEADER);
+    data = find_buf(d, SECBUFFER_DATA);
+    trl = find_buf(d, SECBUFFER_STREAM_TRAILER);
+    if (hdr == NULL || data == NULL || trl == NULL) return SEC_E_INVALID_TOKEN;
+    capH = hdr->cbBuffer;
+    capD = data->cbBuffer;
+    capT = trl->cbBuffer;
+    if (capD > MAX_MESSAGE) return SEC_E_INVALID_PARAMETER;
+    if (capD == 0) { hdr->cbBuffer = 0; trl->cbBuffer = 0; return SEC_E_OK; }
+
+    c->outLen = 0;
+    c->in = NULL;
+    c->inLen = c->inPos = 0;
+    ret = wolfSSL_write(c->ssl, data->pvBuffer, (int)capD);
+    if (ret != (int)capD) {
+        int err = wolfSSL_get_error(c->ssl, ret);
+        logline("%s: encrypting failed: %d %s", c->host, err, err_text(err));
+        return SEC_E_INTERNAL_ERROR;
+    }
+    /* Lay the record out over header | data | trailer, in that order. */
+    total = c->outLen;
+    hl = capH;
+    if (total < capD + hl) hl = total > capD ? total - capD : 0;
+    tl = total - hl - capD;
+    if (total < capD || tl > capT) {
+        logline("%s: record of %lu bytes doesn't fit (%lu+%lu+%lu)", c->host, total, capH, capD, capT);
+        return SEC_E_BUFFER_TOO_SMALL;
+    }
+    memcpy(hdr->pvBuffer, c->out, hl);
+    memcpy(data->pvBuffer, c->out + hl, capD);
+    memcpy(trl->pvBuffer, c->out + hl + capD, tl);
+    hdr->cbBuffer = hl;
+    trl->cbBuffer = tl;
+    c->outLen = 0;
+    return SEC_E_OK;
+}
+
+SECURITY_STATUS SEC_ENTRY P_DecryptMessage(PCtxtHandle h, PSecBufferDesc d, unsigned long seq, unsigned long* qop)
+{
+    Ctx* c = get_ctx(h);
+    PSecBuffer b;
+    BYTE* p;
+    DWORD n, need = 0, used;
+    long whole;
+    int ret, err;
+    (void)seq;
+    if (qop) *qop = 0;
+    if (c == NULL) return SEC_E_INVALID_HANDLE;
+    if (!c->open) return SEC_E_CONTEXT_EXPIRED;
+    if (d == NULL || d->cBuffers < 2 || d->pBuffers == NULL) return SEC_E_INVALID_TOKEN;
+    b = find_buf(d, SECBUFFER_DATA);
+    if (b == NULL) return SEC_E_INVALID_TOKEN;
+    p = (BYTE*)b->pvBuffer;
+    n = b->cbBuffer;
+    if (c->closed) return SEC_I_CONTEXT_EXPIRED;
+
+    whole = whole_records(p, n, &need);
+    if (whole < 0) {
+        logline("%s: data from the server isn't TLS", c->host);
+        return SEC_E_DECRYPT_FAILURE;
+    }
+    if (whole == 0) {
+        set_missing(d, 0, need);
+        return SEC_E_INCOMPLETE_MESSAGE;
+    }
+    if (c->plain == NULL && (c->plain = (BYTE*)malloc(MAX_PLAIN)) == NULL) return SEC_E_INSUFFICIENT_MEMORY;
+
+    c->in = p;
+    c->inLen = (DWORD)whole;
+    c->inPos = 0;
+    c->outLen = 0;
+    ret = wolfSSL_read(c->ssl, c->plain, MAX_PLAIN);
+    err = ret > 0 ? 0 : wolfSSL_get_error(c->ssl, ret);
+    used = c->inPos;
+    if (c->outLen) { logline("%s: dropped %lu bytes wolfSSL wanted to send while reading", c->host, c->outLen); c->outLen = 0; }
+
+    if (ret <= 0 && err != WOLFSSL_ERROR_WANT_READ && err != WOLFSSL_ERROR_ZERO_RETURN) {
+        logline("%s: decrypting failed: %d %s", c->host, err, err_text(err));
+        return map_error(err);
+    }
+    if (ret > (int)used || (ret > 0 && used < 5 + (DWORD)ret)) {
+        logline("%s: plaintext larger than the records it came from", c->host);   /* can't happen */
+        return SEC_E_INTERNAL_ERROR;
+    }
+
+    /* Results in place: header | data | trailer cover the records used; any rest is EXTRA. */
+    {
+        DWORD plain = ret > 0 ? (DWORD)ret : 0;
+        DWORD hl = plain ? 5 : used, tl;
+        tl = used - hl - plain;
+        if (plain) memmove(p + 5, c->plain, plain);
+        d->pBuffers[0].BufferType = SECBUFFER_STREAM_HEADER;
+        d->pBuffers[0].pvBuffer = p;
+        d->pBuffers[0].cbBuffer = hl;
+        d->pBuffers[1].BufferType = SECBUFFER_DATA;
+        d->pBuffers[1].pvBuffer = p + hl;
+        d->pBuffers[1].cbBuffer = plain;
+        if (d->cBuffers > 2) {
+            d->pBuffers[2].BufferType = SECBUFFER_STREAM_TRAILER;
+            d->pBuffers[2].pvBuffer = p + hl + plain;
+            d->pBuffers[2].cbBuffer = tl;
+        }
+        if (d->cBuffers > 3) {
+            d->pBuffers[3].BufferType = n > used ? SECBUFFER_EXTRA : SECBUFFER_EMPTY;
+            d->pBuffers[3].pvBuffer = n > used ? p + used : NULL;
+            d->pBuffers[3].cbBuffer = n > used ? n - used : 0;
+        }
+    }
+    if (err == WOLFSSL_ERROR_ZERO_RETURN) {
+        c->closed = 1;
+        return SEC_I_CONTEXT_EXPIRED;
+    }
+    return SEC_E_OK;
+}
+
+/* ---- attributes ---------------------------------------------------------------- */
+
+typedef struct { DWORD dwProtocol; ALG_ID aiCipher; DWORD dwCipherStrength; ALG_ID aiHash; DWORD dwHashStrength;
+                 ALG_ID aiExch; DWORD dwExchStrength; } ConnInfo;
+
+static void conn_info(Ctx* c, ConnInfo* ci)
+{
+    const char* v = wolfSSL_get_version(c->ssl);
+    const char* name = wolfSSL_get_cipher_name(c->ssl);
+    memset(ci, 0, sizeof(*ci));
+    /* Old callers only know SSL 3 / TLS 1.0 values; report TLS 1.1+ as TLS 1.0
+     * so nothing rejects an "unknown" protocol (the log has the real one). */
+    ci->dwProtocol = SP_PROT_TLS1_CLIENT;
+    (void)v;
+    ci->aiCipher = (name && strstr(name, "AES256")) ? CALG_AES_256 : CALG_AES_128;
+    ci->dwCipherStrength = (name && (strstr(name, "AES256") || strstr(name, "CHACHA"))) ? 256 : 128;
+    ci->aiHash = CALG_SHA1;
+    ci->dwHashStrength = 160;
+    ci->aiExch = CALG_RSA_KEYX;
+    ci->dwExchStrength = 2048;
+}
+
+static SECURITY_STATUS remote_cert(Ctx* c, PCCERT_CONTEXT* out)
+{
+    WOLFSSL_X509_CHAIN* chain = wolfSSL_get_peer_chain(c->ssl);
+    HCERTSTORE st;
+    int i, count;
+    PCCERT_CONTEXT leaf = NULL;
+    *out = NULL;
+    count = chain ? wolfSSL_get_chain_count(chain) : 0;
+    if (count <= 0) return SEC_E_NO_CREDENTIALS;
+    /* A memory store with the whole chain, so the caller's chain building finds
+     * the intermediates (as with the ROM SChannel). The leaf keeps it alive. */
+    st = CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0, 0, NULL);
+    if (st == NULL) return SEC_E_INSUFFICIENT_MEMORY;
+    for (i = 0; i < count; i++) {
+        const BYTE* der = wolfSSL_get_chain_cert(chain, i);
+        int len = wolfSSL_get_chain_length(chain, i);
+        if (der == NULL || len <= 0) continue;
+        if (!CertAddEncodedCertificateToStore(st, X509_ASN_ENCODING, der, (DWORD)len, CERT_STORE_ADD_ALWAYS,
+                                              i == 0 ? &leaf : NULL))
+            logline("%s: crypt32 couldn't read certificate %d of %d (0x%08lx)", c->host, i + 1, count, GetLastError());
+    }
+    CertCloseStore(st, 0);
+    if (leaf == NULL) return SEC_E_INTERNAL_ERROR;
+    *out = leaf;
+    return SEC_E_OK;
+}
+
+static SECURITY_STATUS query_ctx(PCtxtHandle h, unsigned long attr, void* buf, int wide)
+{
+    Ctx* c = get_ctx(h);
+    if (c == NULL) return SEC_E_INVALID_HANDLE;
+    if (buf == NULL) return SEC_E_INVALID_PARAMETER;
+    switch (attr) {
+    case SECPKG_ATTR_STREAM_SIZES: {
+        SecPkgContext_StreamSizes* s = (SecPkgContext_StreamSizes*)buf;
+        s->cbHeader = STREAM_HEADER;
+        s->cbTrailer = STREAM_TRAILER;
+        s->cbMaximumMessage = MAX_MESSAGE;
+        s->cBuffers = 4;
+        s->cbBlockSize = 16;
+        return SEC_E_OK;
+    }
+    case SECPKG_ATTR_REMOTE_CERT_CONTEXT:
+        return remote_cert(c, (PCCERT_CONTEXT*)buf);
+    case SECPKG_ATTR_CONNECTION_INFO:
+        if (!c->open) return SEC_E_INVALID_HANDLE;
+        conn_info(c, (ConnInfo*)buf);
+        return SEC_E_OK;
+    case SECPKG_ATTR_KEY_INFO: {
+        /* Same layout for A and W: two string pointers, then three numbers. */
+        struct { void* sig; void* enc; unsigned long size, sigAlg, encAlg; } *k = buf;
+        const char* name = wolfSSL_get_cipher_name(c->ssl);
+        const char* encName = (name && strstr(name, "CHACHA")) ? "ChaCha20" : (name && strstr(name, "AES256")) ? "AES-256" : "AES-128";
+        const char* sigName = "RSA";
+        size_t i;
+        if (!c->open) return SEC_E_INVALID_HANDLE;
+        if (wide) {
+            WCHAR* s1 = (WCHAR*)LocalAlloc(LPTR, (strlen(sigName) + 1) * sizeof(WCHAR));
+            WCHAR* s2 = (WCHAR*)LocalAlloc(LPTR, (strlen(encName) + 1) * sizeof(WCHAR));
+            for (i = 0; s1 && sigName[i]; i++) s1[i] = sigName[i];
+            for (i = 0; s2 && encName[i]; i++) s2[i] = encName[i];
+            k->sig = s1;
+            k->enc = s2;
+        } else {
+            char* s1 = (char*)LocalAlloc(LPTR, strlen(sigName) + 1);
+            char* s2 = (char*)LocalAlloc(LPTR, strlen(encName) + 1);
+            if (s1) strcpy(s1, sigName);
+            if (s2) strcpy(s2, encName);
+            k->sig = s1;
+            k->enc = s2;
+        }
+        k->size = (name && (strstr(name, "AES256") || strstr(name, "CHACHA"))) ? 256 : 128;
+        k->sigAlg = CALG_RSA_SIGN;
+        k->encAlg = (name && strstr(name, "AES256")) ? CALG_AES_256 : CALG_AES_128;
+        return SEC_E_OK;
+    }
+    }
+    logline("%s: QueryContextAttributes(0x%lx) not supported", c->host, attr);
+    return SEC_E_UNSUPPORTED_FUNCTION;
+}
+
+SECURITY_STATUS SEC_ENTRY P_QueryContextAttributesA(PCtxtHandle h, unsigned long attr, void* buf)
+{
+    return query_ctx(h, attr, buf, 0);
+}
+
+SECURITY_STATUS SEC_ENTRY P_QueryContextAttributesW(PCtxtHandle h, unsigned long attr, void* buf)
+{
+    return query_ctx(h, attr, buf, 1);
+}
+
+SECURITY_STATUS SEC_ENTRY P_MakeSignature(PCtxtHandle h, unsigned long q, PSecBufferDesc d, unsigned long s)
+{
+    (void)h; (void)q; (void)d; (void)s;
+    return SEC_E_UNSUPPORTED_FUNCTION;
+}
+
+SECURITY_STATUS SEC_ENTRY P_VerifySignature(PCtxtHandle h, PSecBufferDesc d, unsigned long s, unsigned long* q)
+{
+    (void)h; (void)d; (void)s; (void)q;
+    return SEC_E_UNSUPPORTED_FUNCTION;
+}
+
+/* ---- the function tables ------------------------------------------------------- */
+
+/* Both tables have the same shape: a version, then 26 function slots in the
+ * order of the CE SDK's SecurityFunctionTableA/W. Filled by position. */
+typedef struct { unsigned long dwVersion; void* fn[26]; } Table;
+static Table g_tableA, g_tableW;
+
+static void fill(Table* t, int wide)
+{
+    void** f = t->fn;
+    memset(t, 0, sizeof(*t));
+    t->dwVersion = 1;
+    f[0]  = wide ? (void*)P_EnumerateSecurityPackagesW : (void*)P_EnumerateSecurityPackagesA;
+    f[1]  = wide ? (void*)P_QueryCredentialsAttributesW : (void*)P_QueryCredentialsAttributesA;
+    f[2]  = wide ? (void*)P_AcquireCredentialsHandleW : (void*)P_AcquireCredentialsHandleA;
+    f[3]  = (void*)P_FreeCredentialsHandle;
+    f[5]  = wide ? (void*)P_InitializeSecurityContextW : (void*)P_InitializeSecurityContextA;
+    f[6]  = (void*)P_AcceptSecurityContext;
+    f[7]  = (void*)P_CompleteAuthToken;
+    f[8]  = (void*)P_DeleteSecurityContext;
+    f[9]  = (void*)P_ApplyControlToken;
+    f[10] = wide ? (void*)P_QueryContextAttributesW : (void*)P_QueryContextAttributesA;
+    f[11] = (void*)P_NoContextOp;
+    f[12] = (void*)P_NoContextOp;
+    f[13] = (void*)P_MakeSignature;
+    f[14] = (void*)P_VerifySignature;
+    f[15] = (void*)P_FreeContextBuffer;
+    f[16] = wide ? (void*)P_QuerySecurityPackageInfoW : (void*)P_QuerySecurityPackageInfoA;
+    f[17] = (void*)P_EncryptMessage;      /* Reserved3 = SealMessage, as in the ROM table */
+    f[18] = (void*)P_DecryptMessage;      /* Reserved4 = UnsealMessage */
+    f[23] = (void*)P_QuerySecurityContextToken;
+    f[24] = (void*)P_EncryptMessage;
+    f[25] = (void*)P_DecryptMessage;
+}
+
+void* SEC_ENTRY P_InitSecurityInterfaceA(void) { return &g_tableA; }
+void* SEC_ENTRY P_InitSecurityInterfaceW(void) { return &g_tableW; }
+
+/* SChannel's own helpers. Nothing seen so far calls them; logged if something does. */
+BOOL WINAPI P_SslCrackCertificate(void* a, DWORD b, DWORD c, void** d)
+{
+    (void)a; (void)c;
+    if (d) *d = NULL;
+    logline("SslCrackCertificate(%lu bytes): not supported", b);
+    SetLastError(ERROR_NOT_SUPPORTED);
+    return FALSE;
+}
+void WINAPI P_SslFreeCertificate(void* a) { (void)a; }
+DWORD WINAPI P_SslGetMaximumKeySize(DWORD a) { (void)a; return 256; }
+BOOL WINAPI P_SslGetDefaultIssuers(void* a, DWORD* b) { (void)a; if (b) *b = 0; return FALSE; }
+BOOL WINAPI P_SslEmptyCache(void) { return TRUE; }
+
+/* Lets the installer tell this DLL from the ROM SChannel, and which version it is. */
+DWORD WINAPI CeTlsVersion(void) { return CETLS_VERSION; }
+
+BOOL WINAPI DllMain(HANDLE inst, DWORD reason, LPVOID reserved)
+{
+    (void)inst; (void)reserved;
+    if (reason == DLL_PROCESS_ATTACH) {
+        WCHAR exe[MAX_PATH], *name;
+        InitializeCriticalSection(&g_lock);
+        fill(&g_tableA, 0);
+        fill(&g_tableW, 1);
+        read_settings();
+        exe[0] = 0;
+        GetModuleFileName(NULL, exe, MAX_PATH);
+        name = wcsrchr(exe, L'\\');
+        WideCharToMultiByte(CP_ACP, 0, name ? name + 1 : exe, -1, g_proc, sizeof(g_proc), NULL, NULL);
+        g_proc[sizeof(g_proc) - 1] = 0;
+    } else if (reason == DLL_PROCESS_DETACH) {
+        /* Nothing heavy here: the process is going away. */
+    }
+    return TRUE;
+}

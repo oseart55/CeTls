@@ -1,0 +1,39 @@
+; schannel.dll exports, mapped to CeTls's internal names (so they can't clash
+; with the SDK headers' prototypes).
+LIBRARY schannel
+EXPORTS
+    InitSecurityInterfaceA=P_InitSecurityInterfaceA
+    InitSecurityInterfaceW=P_InitSecurityInterfaceW
+    EnumerateSecurityPackagesA=P_EnumerateSecurityPackagesA
+    EnumerateSecurityPackagesW=P_EnumerateSecurityPackagesW
+    QuerySecurityPackageInfoA=P_QuerySecurityPackageInfoA
+    QuerySecurityPackageInfoW=P_QuerySecurityPackageInfoW
+    AcquireCredentialsHandleA=P_AcquireCredentialsHandleA
+    AcquireCredentialsHandleW=P_AcquireCredentialsHandleW
+    FreeCredentialsHandle=P_FreeCredentialsHandle
+    QueryCredentialsAttributesA=P_QueryCredentialsAttributesA
+    QueryCredentialsAttributesW=P_QueryCredentialsAttributesW
+    InitializeSecurityContextA=P_InitializeSecurityContextA
+    InitializeSecurityContextW=P_InitializeSecurityContextW
+    AcceptSecurityContext=P_AcceptSecurityContext
+    CompleteAuthToken=P_CompleteAuthToken
+    DeleteSecurityContext=P_DeleteSecurityContext
+    ApplyControlToken=P_ApplyControlToken
+    QueryContextAttributesA=P_QueryContextAttributesA
+    QueryContextAttributesW=P_QueryContextAttributesW
+    ImpersonateSecurityContext=P_NoContextOp
+    RevertSecurityContext=P_NoContextOp
+    MakeSignature=P_MakeSignature
+    VerifySignature=P_VerifySignature
+    FreeContextBuffer=P_FreeContextBuffer
+    QuerySecurityContextToken=P_QuerySecurityContextToken
+    SealMessage=P_EncryptMessage
+    UnsealMessage=P_DecryptMessage
+    EncryptMessage=P_EncryptMessage
+    DecryptMessage=P_DecryptMessage
+    SslCrackCertificate=P_SslCrackCertificate
+    SslFreeCertificate=P_SslFreeCertificate
+    SslGetMaximumKeySize=P_SslGetMaximumKeySize
+    SslGetDefaultIssuers=P_SslGetDefaultIssuers
+    SslEmptyCache=P_SslEmptyCache
+    CeTlsVersion

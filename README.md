@@ -15,12 +15,15 @@ already uses.
 2. **Spy (done).** `CeTlsSpy` stood in for the secure-sockets layer
    (`ssllsp.dll`). It showed that WinINet doesn't use that layer at all (see
    below), so it is kept only for apps that use `SO_SECURE` sockets.
-3. **Shadow test (now).** `SchShadow` puts a logging stand-in for
-   `schannel.dll` in `\Windows` for about a minute, to learn two things:
-   whether a RAM file can stand in for the ROM module, and exactly which SSPI
-   calls WinINet makes. Then it puts the original back.
-4. **TLS layer.** A `schannel.dll` replacement backed by wolfSSL (TLS 1.2 /
-   1.3), plus a modern root store, tested with IE and existing apps.
+3. **Shadow test (done).** `SchShadow` put a logging stand-in for
+   `schannel.dll` in `\Windows` for a minute. It showed that a RAM file can
+   stand in for the ROM module, and exactly which SSPI calls WinINet makes.
+   `RootTest` showed that the device's own certificate check copes with
+   modern (SHA-256) certificates.
+4. **TLS layer (now).** **CeTls**: a `schannel.dll` built on wolfSSL, installed
+   in `\Windows` by `CeTls.exe`. See [CeTls itself](#cetls-itself).
+5. **Later.** TLS 1.3 and ECDSA certificates (once it's known whether this
+   crypt32 can check ECDSA), and a root store update.
 
 ## What we know so far (MC55A, Windows Embedded Handheld 6.5)
 
@@ -60,6 +63,55 @@ already uses.
   A replacement SChannel can offer TLS 1.2 / 1.3 regardless of the `0xa0`
   mask, but trust also depends on what's in that store and whether crypt32
   can check modern signatures. `RootTest` checks that.
+
+## CeTls itself
+
+`cetls.dll` (in `Provider/`) is a complete SChannel for the calls WinINet and
+other SSPI clients make: the ANSI and Unicode function tables, credentials,
+the client handshake, `EncryptMessage` / `DecryptMessage` (also exported as
+`SealMessage` / `UnsealMessage`), the stream sizes, connection information,
+the server's certificate chain, and shutdown. `CeTls.exe` (in `Setup/`)
+installs it as `\Windows\schannel.dll`.
+
+**What changes:** TLS 1.2 with ECDHE and AES-GCM or ChaCha20-Poly1305, and
+SNI (the server name; without it many servers send the wrong certificate).
+TLS 1.0 and 1.1 stay available, so servers that work with the ROM TLS keep
+working.
+
+**What stays the same:** WinINet asks for *manual* certificate validation, so
+the ROM SChannel never decided trust, and neither does CeTls. It hands WinINet
+the server's whole certificate chain and WinINet checks it against the
+device's ROOT store, exactly as before.
+
+**Limits, and why:**
+
+| | |
+|---|---|
+| **No TLS 1.3 yet** | WinINet checks the certificate itself, and this device's crypt32 is only known to handle RSA. In TLS 1.2, offering only RSA cipher suites makes a server send its RSA certificate; TLS 1.3 has no such lever in this wolfSSL build. |
+| **RSA certificates only** | Same reason. A server with only an ECDSA certificate fails the handshake (most big sites also have an RSA one). |
+| **Client only** | No server side (`AcceptSecurityContext`) and no client certificates. |
+| **No renegotiation** | Rarely used; TLS 1.3 removed it. |
+
+**Installing:** install **CeTls** from App Store, soft-reset, connect to
+Wi-Fi, and open CeTls. It checks `cetls.dll`, copies it into `\Windows`, tests
+five HTTPS sites in a fresh process, and asks whether to keep it. Programs
+started afterwards use it; soft-reset so that every program does.
+
+**Removing:** open CeTls and choose **No (uninstall)**, or uninstall it in App
+Store. If the DLL is in use, it is removed at the next soft reset. A clean
+boot always brings the ROM SChannel back. App Store has its own TLS
+(CeHttps), so it keeps working whatever happens to `schannel.dll`.
+
+**Log:** `CeTls.log` next to `CeTls.exe`: one line per connection (host,
+protocol, cipher, time), and any errors. Never any data.
+
+**Testing on a PC:** `sh Provider/test/run.sh` builds `cetls.c` on Linux and
+runs it against a local OpenSSL server the way WinINet drives SChannel: every
+protocol and cipher family, reading the socket in pieces from 1 byte to 16 KB,
+with a 437 KB download checked byte for byte.
+
+**Building:** `CeTls.sln` builds everything. The provider needs wolfSSL in
+`third_party/wolfssl` (a git submodule: `git submodule update --init`).
 
 ## Running the root test
 
