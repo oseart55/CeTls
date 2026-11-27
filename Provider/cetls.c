@@ -40,8 +40,8 @@
 #include <wolfssl/error-ssl.h>
 #include <wolfssl/wolfcrypt/error-crypt.h>
 
-#define CETLS_VERSION 0x00010000          /* 1.0.0 */
-#define CETLS_VERSION_TEXT "1.0.0"
+#define CETLS_VERSION 0x00010001          /* 1.0.1 */
+#define CETLS_VERSION_TEXT "1.0.1"
 
 #define CRED_MAGIC 0x43544c43             /* 'CTLC' */
 #define CTX_MAGIC  0x43544c58             /* 'CTLX' */
@@ -77,7 +77,7 @@
 static const char PACKAGE_A[] = "Microsoft Unified Security Protocol Provider";
 static const WCHAR PACKAGE_W[] = L"Microsoft Unified Security Protocol Provider";
 static const char COMMENT_A[] = "CeTls " CETLS_VERSION_TEXT " (wolfSSL)";
-static const WCHAR COMMENT_W[] = L"CeTls " L"1.0.0" L" (wolfSSL)";
+static const WCHAR COMMENT_W[] = L"CeTls " L"1.0.1" L" (wolfSSL)";
 
 /* RSA-authenticated suites only (see user_settings.h), strongest first; static
  * RSA and CBC last, for old servers. */
@@ -105,6 +105,7 @@ typedef struct {
     BYTE* out;
     DWORD outLen, outCap;
     BYTE* plain;              /* MAX_PLAIN scratch for DecryptMessage */
+    int chainLogged;
     DWORD started;            /* GetTickCount at the first call */
 } Ctx;
 
@@ -827,6 +828,56 @@ static void conn_info(Ctx* c, ConnInfo* ci)
     ci->dwExchStrength = 2048;
 }
 
+#ifndef CETLS_HOST_TEST
+/* Once per connection: what the server sent, and what crypt32 makes of it - the
+ * same chain building WinINet's own check does. */
+static void log_chain(Ctx* c, PCCERT_CONTEXT leaf, int count)
+{
+    static const struct { DWORD bit; const char* name; } BITS[] = {
+        { 0x00000001, "not time valid" }, { 0x00000004, "revoked" }, { 0x00000008, "signature not valid" },
+        { 0x00000010, "not valid for usage" }, { 0x00000020, "untrusted root" },
+        { 0x00000040, "revocation unknown" }, { 0x00000080, "cyclic" }, { 0x00010000, "partial chain" },
+        { 0x01000000, "offline revocation" }, { 0, NULL } };
+    CERT_CHAIN_PARA para;
+    PCCERT_CHAIN_CONTEXT chain = NULL;
+    PCCERT_CONTEXT x = NULL;
+    char names[300];
+    int i, n = 0;
+    names[0] = 0;
+    while ((x = CertEnumCertificatesInStore(leaf->hCertStore, x)) != NULL) {
+        WCHAR w[80];
+        char a[80];
+        w[0] = 0;
+        CertGetNameString(x, CERT_NAME_SIMPLE_DISPLAY_TYPE, 0, NULL, w, 80);
+        WideCharToMultiByte(CP_ACP, 0, w, -1, a, sizeof(a), NULL, NULL);
+        a[sizeof(a) - 1] = 0;
+        n += _snprintf(names + n, sizeof(names) - n - 1, "%s%s", n ? " | " : "", a);
+        if (n >= (int)sizeof(names) - 2) break;
+    }
+    names[sizeof(names) - 1] = 0;
+    logline("%s: the server sent %d certificate(s): %s", c->host, count, names);
+    memset(&para, 0, sizeof(para));
+    para.cbSize = sizeof(para);
+    if (!CertGetCertificateChain(NULL, leaf, NULL, leaf->hCertStore, &para, 0, NULL, &chain)) {
+        logline("%s: CertGetCertificateChain failed (0x%08lx)", c->host, GetLastError());
+        return;
+    }
+    {
+        char why[300];
+        DWORD e = chain->TrustStatus.dwErrorStatus;
+        int k = 0;
+        why[0] = 0;
+        for (i = 0; BITS[i].name; i++)
+            if (e & BITS[i].bit) k += _snprintf(why + k, sizeof(why) - k - 1, "%s%s", k ? ", " : "", BITS[i].name);
+        why[sizeof(why) - 1] = 0;
+        logline("%s: crypt32's chain: error 0x%08lx%s%s%s, info 0x%08lx, %lu element(s)", c->host, e,
+                e ? " (" : " (trusted", why, ")", chain->TrustStatus.dwInfoStatus,
+                chain->cChain ? chain->rgpChain[0]->cElement : 0);
+    }
+    CertFreeCertificateChain(chain);
+}
+#endif
+
 static SECURITY_STATUS remote_cert(Ctx* c, PCCERT_CONTEXT* out)
 {
     WOLFSSL_X509_CHAIN* chain = wolfSSL_get_peer_chain(c->ssl);
@@ -850,6 +901,9 @@ static SECURITY_STATUS remote_cert(Ctx* c, PCCERT_CONTEXT* out)
     }
     CertCloseStore(st, 0);
     if (leaf == NULL) return SEC_E_INTERNAL_ERROR;
+#ifndef CETLS_HOST_TEST
+    if (!c->chainLogged) { c->chainLogged = 1; log_chain(c, leaf, count); }
+#endif
     *out = leaf;
     return SEC_E_OK;
 }

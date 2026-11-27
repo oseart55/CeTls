@@ -64,6 +64,13 @@ already uses.
   mask, but trust also depends on what's in that store and whether crypt32
   can check modern signatures. `RootTest` checks that.
 
+- **CeTls 1.0.0 on the MC55A:** TLS 1.2 handshakes worked with
+  howsmyssl, `api.github.com`, `raw.githubusercontent.com` and Google
+  (ECDHE-RSA-AES128-GCM, about 300 ms), but WinINet then rejected every
+  certificate (12055). Wikipedia has only an ECDSA certificate now, so its
+  handshake fails as expected. 1.0.1 logs crypt32's view of each chain and
+  which WinINet check fails.
+
 ## CeTls itself
 
 `cetls.dll` (in `Provider/`) is a complete SChannel for the calls WinINet and

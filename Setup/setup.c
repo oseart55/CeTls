@@ -20,7 +20,7 @@
 #include <stdio.h>
 #include <string.h>
 
-#define VERSION "1.0.0"
+#define VERSION "1.0.1"
 #define TITLE L"CeTls"
 #define TARGET L"\\Windows\\schannel.dll"
 #define CLEANUP_EXE L"\\Windows\\CeTlsCleanup.exe"
@@ -210,6 +210,66 @@ static const struct { const WCHAR* host; const WCHAR* path; const char* why; } S
     { NULL, NULL, NULL }
 };
 
+/* One request; extra = WinINet security flags to add. Returns 0 or the error; *preq keeps the request open. */
+static DWORD send_site(HINTERNET inet, int i, DWORD extra, HINTERNET* pcon, HINTERNET* preq)
+{
+    HINTERNET con, req;
+    *pcon = *preq = NULL;
+    con = InternetConnect(inet, SITES[i].host, INTERNET_DEFAULT_HTTPS_PORT, NULL, NULL, INTERNET_SERVICE_HTTP, 0, 0);
+    if (con == NULL) return GetLastError();
+    req = HttpOpenRequest(con, L"GET", SITES[i].path, NULL, NULL, NULL,
+                          INTERNET_FLAG_SECURE | INTERNET_FLAG_RELOAD | INTERNET_FLAG_NO_CACHE_WRITE, 0);
+    *pcon = con;
+    if (req == NULL) return GetLastError();
+    *preq = req;
+    if (extra) {
+        DWORD flags = 0, len = sizeof(flags);
+        InternetQueryOption(req, INTERNET_OPTION_SECURITY_FLAGS, &flags, &len);
+        flags |= extra;
+        InternetSetOption(req, INTERNET_OPTION_SECURITY_FLAGS, &flags, sizeof(flags));
+    }
+    return HttpSendRequest(req, NULL, 0, NULL, 0) ? 0 : GetLastError();
+}
+
+static void close_site(HINTERNET con, HINTERNET req)
+{
+    if (req) InternetCloseHandle(req);
+    if (con) InternetCloseHandle(con);
+}
+
+static int is_cert_error(DWORD e)
+{
+    return e == 12055 || e == 12045 || e == 12057 || e == 12037 || e == 12038 || e == 12169 || e == 12179;
+}
+
+/* Which of WinINet's certificate checks fails: its error bits, then each check ignored in turn. */
+static void diagnose(HINTERNET inet, int i, HINTERNET req)
+{
+    static const struct { DWORD bit; const char* name; } ERRS[] = {
+        { 0x00800000, "revocation check failed" }, { 0x01000000, "unknown CA" },
+        { 0x02000000, "name doesn't match" }, { 0x04000000, "date invalid" }, { 0, NULL } };
+    static const struct { DWORD flag; const char* name; } IGN[] = {
+        { SECURITY_FLAG_IGNORE_UNKNOWN_CA, "unknown CA" }, { SECURITY_FLAG_IGNORE_REVOCATION, "revocation" },
+        { SECURITY_FLAG_IGNORE_CERT_DATE_INVALID, "dates" }, { SECURITY_FLAG_IGNORE_CERT_CN_INVALID, "name" },
+        { SECURITY_FLAG_IGNORE_WRONG_USAGE, "usage" }, { 0, NULL } };
+    DWORD flags = 0, len = sizeof(flags);
+    char why[200];
+    int k, n = 0;
+    why[0] = 0;
+    if (InternetQueryOption(req, INTERNET_OPTION_SECURITY_FLAGS, &flags, &len))
+        for (k = 0; ERRS[k].name; k++)
+            if (flags & ERRS[k].bit) n += _snprintf(why + n, sizeof(why) - n - 1, "%s%s", n ? ", " : "", ERRS[k].name);
+    why[sizeof(why) - 1] = 0;
+    logline("[test]   WinINet security flags 0x%08lx: %s", flags, n ? why : "no error bits");
+    for (k = 0; IGN[k].name; k++) {
+        HINTERNET c2, r2;
+        DWORD e2 = send_site(inet, i, IGN[k].flag, &c2, &r2);
+        logline("[test]   ignoring only the %s check: %s", IGN[k].name,
+                e2 == 0 ? "OK  <-- the failing check" : is_cert_error(e2) ? "still a certificate error" : "another error");
+        close_site(c2, r2);
+    }
+}
+
 static int child_test(void)
 {
     HINTERNET inet;
@@ -231,11 +291,9 @@ static int child_test(void)
     InternetSetOption(inet, INTERNET_OPTION_CONNECT_TIMEOUT, &timeout, sizeof(timeout));
     InternetSetOption(inet, INTERNET_OPTION_RECEIVE_TIMEOUT, &timeout, sizeof(timeout));
     for (i = 0; SITES[i].host; i++) {
-        DWORD t0 = GetTickCount(), e = 0;
-        HINTERNET con = InternetConnect(inet, SITES[i].host, INTERNET_DEFAULT_HTTPS_PORT, NULL, NULL, INTERNET_SERVICE_HTTP, 0, 0);
-        HINTERNET req = con ? HttpOpenRequest(con, L"GET", SITES[i].path, NULL, NULL, NULL,
-                                              INTERNET_FLAG_SECURE | INTERNET_FLAG_RELOAD | INTERNET_FLAG_NO_CACHE_WRITE, 0) : NULL;
-        if (req == NULL || !HttpSendRequest(req, NULL, 0, NULL, 0)) e = GetLastError();
+        DWORD t0 = GetTickCount(), e;
+        HINTERNET con, req;
+        e = send_site(inet, i, 0, &con, &req);
         if (e == 0) {
             DWORD status = 0, len = sizeof(status), got = 0, r;
             static char body[4096];
@@ -266,9 +324,9 @@ static int child_test(void)
                 if (ci.lpszSignatureAlgName) LocalFree(ci.lpszSignatureAlgName);
                 if (ci.lpszEncryptionAlgName) LocalFree(ci.lpszEncryptionAlgName);
             }
-            InternetCloseHandle(req);
+            if (is_cert_error(e)) diagnose(inet, i, req);
         }
-        if (con) InternetCloseHandle(con);
+        close_site(con, req);
     }
     InternetCloseHandle(inet);
     logline("[test] %d of %d sites worked", ok, i);
