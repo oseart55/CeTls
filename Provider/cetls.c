@@ -40,8 +40,8 @@
 #include <wolfssl/error-ssl.h>
 #include <wolfssl/wolfcrypt/error-crypt.h>
 
-#define CETLS_VERSION 0x00010005          /* 1.0.5 */
-#define CETLS_VERSION_TEXT "1.0.5"
+#define CETLS_VERSION 0x00010006          /* 1.0.6 */
+#define CETLS_VERSION_TEXT "1.0.6"
 
 #define CRED_MAGIC 0x43544c43             /* 'CTLC' */
 #define CTX_MAGIC  0x43544c58             /* 'CTLX' */
@@ -77,7 +77,7 @@
 static const char PACKAGE_A[] = "Microsoft Unified Security Protocol Provider";
 static const WCHAR PACKAGE_W[] = L"Microsoft Unified Security Protocol Provider";
 static const char COMMENT_A[] = "CeTls " CETLS_VERSION_TEXT " (wolfSSL)";
-static const WCHAR COMMENT_W[] = L"CeTls " L"1.0.5" L" (wolfSSL)";
+static const WCHAR COMMENT_W[] = L"CeTls " L"1.0.6" L" (wolfSSL)";
 
 /* RSA-authenticated suites only (see user_settings.h), strongest first; static
  * RSA and CBC last, for old servers. */
@@ -901,7 +901,7 @@ static void conn_info(Ctx* c, ConnInfo* ci)
     ci->dwCipherStrength = (name && (strstr(name, "AES256") || strstr(name, "CHACHA"))) ? 256 : 128;
     ci->aiHash = CALG_SHA1;
     ci->dwHashStrength = 160;
-    ci->aiExch = CALG_RSA_KEYX;
+    ci->aiExch = CALG_RSA_SIGN;                    /* what the ROM SChannel reports */
     ci->dwExchStrength = 2048;
 }
 
@@ -1013,6 +1013,42 @@ static void log_chain(Ctx* c, WOLFSSL_X509_CHAIN* sent, int count)
 }
 #endif
 
+/* ---- recent server certificates and their hosts (for SslCrackCertificate) ------ */
+
+#define RECENT 8
+static struct { BYTE* der; DWORD len; char host[256]; } g_recent[RECENT];
+static int g_recentNext;
+
+static void remember_leaf(const BYTE* der, DWORD len, const char* host)
+{
+    BYTE* copy = (BYTE*)malloc(len);
+    if (copy == NULL || host == NULL || host[0] == 0) { free(copy); return; }
+    memcpy(copy, der, len);
+    EnterCriticalSection(&g_lock);
+    free(g_recent[g_recentNext].der);
+    g_recent[g_recentNext].der = copy;
+    g_recent[g_recentNext].len = len;
+    strncpy(g_recent[g_recentNext].host, host, sizeof(g_recent[0].host) - 1);
+    g_recent[g_recentNext].host[sizeof(g_recent[0].host) - 1] = 0;
+    g_recentNext = (g_recentNext + 1) % RECENT;
+    LeaveCriticalSection(&g_lock);
+}
+
+/* The host CeTls fetched this exact certificate from, if it was recent. */
+static int host_of(const BYTE* der, DWORD len, char* host, size_t cap)
+{
+    int i, found = 0;
+    EnterCriticalSection(&g_lock);
+    for (i = 0; i < RECENT && !found; i++)
+        if (g_recent[i].der && g_recent[i].len == len && memcmp(g_recent[i].der, der, len) == 0) {
+            strncpy(host, g_recent[i].host, cap - 1);
+            host[cap - 1] = 0;
+            found = 1;
+        }
+    LeaveCriticalSection(&g_lock);
+    return found;
+}
+
 static SECURITY_STATUS remote_cert(Ctx* c, PCCERT_CONTEXT* out)
 {
     WOLFSSL_X509_CHAIN* chain = wolfSSL_get_peer_chain(c->ssl);
@@ -1042,6 +1078,7 @@ static SECURITY_STATUS remote_cert(Ctx* c, PCCERT_CONTEXT* out)
     if (leaf == NULL) { CertCloseStore(st, 0); return SEC_E_INTERNAL_ERROR; }
     c->store = st;
     c->leaf = leaf;
+    remember_leaf(leaf->pbCertEncoded, leaf->cbCertEncoded, c->host);
 #ifndef CETLS_HOST_TEST
     if (!c->chainLogged) { c->chainLogged = 1; log_chain(c, chain, count); }
 #endif
@@ -1177,16 +1214,130 @@ static void fill(Table* t, int wide)
 void* SEC_ENTRY P_InitSecurityInterfaceA(void) { return &g_tableA; }
 void* SEC_ENTRY P_InitSecurityInterfaceW(void) { return &g_tableW; }
 
-/* SChannel's own helpers. Nothing seen so far calls them; logged if something does. */
-BOOL WINAPI P_SslCrackCertificate(void* a, DWORD b, DWORD c, void** d)
+/* ---- SChannel's own certificate helpers ----------------------------------------- */
+
+#ifndef CETLS_HOST_TEST
+/* RFC 6125 host matching: case-insensitive, '*' only as the whole leftmost label. */
+static int host_matches(const char* host, const char* pattern)
 {
-    (void)a; (void)c;
-    if (d) *d = NULL;
-    logline("SslCrackCertificate(%lu bytes): not supported", b);
-    SetLastError(ERROR_NOT_SUPPORTED);
-    return FALSE;
+    if (pattern[0] == '*' && pattern[1] == '.') {
+        const char* dot = strchr(host, '.');
+        if (dot == NULL || dot == host) return 0;
+        return _stricmp(dot, pattern + 1) == 0 && strchr(pattern + 2, '.') != NULL;
+    }
+    return _stricmp(host, pattern) == 0;
 }
-void WINAPI P_SslFreeCertificate(void* a) { (void)a; }
+
+/* Does the certificate's subjectAltName (or, without one, its CN) cover host? */
+static int cert_covers(PCCERT_CONTEXT cc, const char* host)
+{
+    typedef BOOL (WINAPI *DecodeFn)(DWORD, LPCSTR, const BYTE*, DWORD, DWORD, void*, void*, DWORD*);
+    PCERT_EXTENSION ext = CertFindExtension(szOID_SUBJECT_ALT_NAME2, cc->pCertInfo->cExtension, cc->pCertInfo->rgExtension);
+    HMODULE m;
+    DecodeFn decode;
+    CERT_ALT_NAME_INFO* alt = NULL;
+    DWORD sz = 0, i;
+    int ok = 0;
+    if (ext == NULL) {
+        char cn[256];
+        cn[0] = 0;
+        CertGetNameStringA(cc, CERT_NAME_ATTR_TYPE, 0, (void*)szOID_COMMON_NAME, cn, sizeof(cn));
+        return cn[0] && host_matches(host, cn);
+    }
+    m = LoadLibrary(L"crypt32.dll");
+    decode = m ? (DecodeFn)GetProcAddress(m, L"CryptDecodeObjectEx") : NULL;
+    if (decode && decode(X509_ASN_ENCODING, X509_ALTERNATE_NAME, ext->Value.pbData, ext->Value.cbData,
+                         CRYPT_DECODE_ALLOC_FLAG, NULL, &alt, &sz) && alt) {
+        for (i = 0; i < alt->cAltEntry && !ok; i++)
+            if (alt->rgAltEntry[i].dwAltNameChoice == CERT_ALT_NAME_DNS_NAME && alt->rgAltEntry[i].pwszDNSName) {
+                char name[256];
+                WideCharToMultiByte(CP_ACP, 0, alt->rgAltEntry[i].pwszDNSName, -1, name, sizeof(name), NULL, NULL);
+                name[sizeof(name) - 1] = 0;
+                ok = host_matches(host, name);
+            }
+        LocalFree(alt);
+    }
+    if (m) FreeLibrary(m);
+    return ok;
+}
+
+static char* name_str(PCERT_NAME_BLOB name)
+{
+    DWORD n = CertNameToStrA(X509_ASN_ENCODING, name, CERT_X500_NAME_STR | CERT_NAME_STR_NO_PLUS_FLAG, NULL, 0);
+    char* s = (char*)LocalAlloc(LPTR, n ? n : 1);
+    if (s && n) CertNameToStrA(X509_ASN_ENCODING, name, CERT_X500_NAME_STR | CERT_NAME_STR_NO_PLUS_FLAG, s, n);
+    return s;
+}
+#endif
+
+/* The pre-CryptoAPI way to read a certificate, which WinINet on CE uses for its
+ * name check (it imports it by ordinal, 29 in the ROM). Subject and issuer come
+ * back as "CN=..., O=..." strings. Old callers compare the host with the CN only,
+ * so when the certificate's subjectAltName covers the host CeTls just fetched it
+ * from (checked here, wildcards per RFC 6125), the subject is given as that
+ * host's CN. */
+BOOL WINAPI P_SslCrackCertificate(BYTE* pb, DWORD cb, DWORD flags, X509Certificate** out)
+{
+#ifdef CETLS_HOST_TEST
+    (void)pb; (void)cb; (void)flags;
+    if (out) *out = NULL;
+    return FALSE;
+#else
+    PCCERT_CONTEXT cc;
+    X509Certificate* x;
+    char host[256];
+    DWORD i, n;
+    (void)flags;
+    if (out == NULL || pb == NULL) { SetLastError(ERROR_INVALID_PARAMETER); return FALSE; }
+    *out = NULL;
+    cc = CertCreateCertificateContext(X509_ASN_ENCODING, pb, cb);
+    if (cc == NULL) { logline("SslCrackCertificate: crypt32 can't read %lu bytes (0x%08lx)", cb, GetLastError()); return FALSE; }
+    x = (X509Certificate*)LocalAlloc(LPTR, sizeof(X509Certificate));
+    if (x == NULL) { CertFreeCertificateContext(cc); SetLastError(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    x->Version = cc->pCertInfo->dwVersion;
+    n = cc->pCertInfo->SerialNumber.cbData;
+    if (n > sizeof(x->SerialNumber)) n = sizeof(x->SerialNumber);
+    memcpy(x->SerialNumber, cc->pCertInfo->SerialNumber.pbData, n);
+    x->SignatureAlgorithm = CertOIDToAlgId(cc->pCertInfo->SignatureAlgorithm.pszObjId);
+    x->ValidFrom = cc->pCertInfo->NotBefore;
+    x->ValidUntil = cc->pCertInfo->NotAfter;
+    x->pszIssuer = name_str(&cc->pCertInfo->Issuer);
+    if (host_of(pb, cb, host, sizeof(host)) && cert_covers(cc, host)) {
+        x->pszSubject = (char*)LocalAlloc(LPTR, strlen(host) + 4);
+        if (x->pszSubject) { strcpy(x->pszSubject, "CN="); strcat(x->pszSubject, host); }
+        logline("SslCrackCertificate: the certificate covers %s (checked by CeTls)", host);
+    } else {
+        x->pszSubject = name_str(&cc->pCertInfo->Subject);
+        logline("SslCrackCertificate: subject \"%s\"", x->pszSubject ? x->pszSubject : "?");
+    }
+    n = cc->pCertInfo->SubjectPublicKeyInfo.PublicKey.cbData;
+    x->pPublicKey = (PctPublicKey*)LocalAlloc(LPTR, sizeof(PctPublicKey) + n);
+    if (x->pPublicKey) {
+        x->pPublicKey->Type = 1;
+        x->pPublicKey->cbKey = n;
+        for (i = 0; i < n; i++) x->pPublicKey->pKey[i] = cc->pCertInfo->SubjectPublicKeyInfo.PublicKey.pbData[i];
+    }
+    CertFreeCertificateContext(cc);
+    *out = x;
+    return TRUE;
+#endif
+}
+
+void WINAPI P_SslFreeCertificate(X509Certificate* x)
+{
+    if (x == NULL) return;
+    if (x->pszIssuer) LocalFree(x->pszIssuer);
+    if (x->pszSubject) LocalFree(x->pszSubject);
+    if (x->pPublicKey) LocalFree(x->pPublicKey);
+    LocalFree(x);
+}
+
+/* ROM ordinals whose names aren't known (16, 26, 28, 34, 35): logged if called. */
+DWORD WINAPI P_Ordinal16(void) { logline("ROM ordinal 16 called (unknown; returned 0)"); return 0; }
+DWORD WINAPI P_Ordinal26(void) { logline("ROM ordinal 26 called (unknown; returned 0)"); return 0; }
+DWORD WINAPI P_Ordinal28(void) { logline("ROM ordinal 28 called (unknown; returned 0)"); return 0; }
+DWORD WINAPI P_Ordinal34(void) { logline("ROM ordinal 34 called (unknown; returned 0)"); return 0; }
+DWORD WINAPI P_Ordinal35(void) { logline("ROM ordinal 35 called (unknown; returned 0)"); return 0; }
 DWORD WINAPI P_SslGetMaximumKeySize(DWORD a) { (void)a; return 256; }
 BOOL WINAPI P_SslGetDefaultIssuers(void* a, DWORD* b) { (void)a; if (b) *b = 0; return FALSE; }
 BOOL WINAPI P_SslEmptyCache(void) { return TRUE; }

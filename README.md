@@ -91,7 +91,14 @@ already uses.
   with the server's certificate listed first. 1.0.5 tags certificates with
   both encodings, as desktop SChannel does, and CeTls.exe now drives the ROM
   SChannel to howsmyssl before installing and logs exactly what it hands
-  back, to compare.
+  back, to compare. Its log: the ROM hands back the same certificate
+  (encoding 1), the same three in its store, only the SHA-1 hash property -
+  so the difference is elsewhere. Likely cause: WinINet calls
+  `SslCrackCertificate` by **ordinal** (29 in the ROM), and CeTls's ordinal
+  29 was `DecryptMessage`. 1.0.6 exports everything at the ROM's ordinals and
+  implements `SslCrackCertificate`; since old WinINet checks only the CN, a
+  certificate whose subjectAltName covers the host (checked by CeTls, RFC
+  6125 wildcards) is reported with that host as its CN.
 
 ## CeTls itself
 

@@ -1,39 +1,44 @@
-; schannel.dll exports, mapped to CeTls's internal names (so they can't clash
-; with the SDK headers' prototypes).
+; schannel.dll exports, with the ROM SChannel's ordinals (WinINet on CE imports some
+; of them by ordinal), mapped to CeTls's internal names.
 LIBRARY schannel
 EXPORTS
-    InitSecurityInterfaceA=P_InitSecurityInterfaceA
-    InitSecurityInterfaceW=P_InitSecurityInterfaceW
-    EnumerateSecurityPackagesA=P_EnumerateSecurityPackagesA
-    EnumerateSecurityPackagesW=P_EnumerateSecurityPackagesW
-    QuerySecurityPackageInfoA=P_QuerySecurityPackageInfoA
-    QuerySecurityPackageInfoW=P_QuerySecurityPackageInfoW
-    AcquireCredentialsHandleA=P_AcquireCredentialsHandleA
-    AcquireCredentialsHandleW=P_AcquireCredentialsHandleW
-    FreeCredentialsHandle=P_FreeCredentialsHandle
-    QueryCredentialsAttributesA=P_QueryCredentialsAttributesA
-    QueryCredentialsAttributesW=P_QueryCredentialsAttributesW
-    InitializeSecurityContextA=P_InitializeSecurityContextA
-    InitializeSecurityContextW=P_InitializeSecurityContextW
-    AcceptSecurityContext=P_AcceptSecurityContext
-    CompleteAuthToken=P_CompleteAuthToken
-    DeleteSecurityContext=P_DeleteSecurityContext
-    ApplyControlToken=P_ApplyControlToken
-    QueryContextAttributesA=P_QueryContextAttributesA
-    QueryContextAttributesW=P_QueryContextAttributesW
-    ImpersonateSecurityContext=P_NoContextOp
-    RevertSecurityContext=P_NoContextOp
-    MakeSignature=P_MakeSignature
-    VerifySignature=P_VerifySignature
-    FreeContextBuffer=P_FreeContextBuffer
-    QuerySecurityContextToken=P_QuerySecurityContextToken
-    SealMessage=P_EncryptMessage
-    UnsealMessage=P_DecryptMessage
-    EncryptMessage=P_EncryptMessage
-    DecryptMessage=P_DecryptMessage
-    SslCrackCertificate=P_SslCrackCertificate
-    SslFreeCertificate=P_SslFreeCertificate
-    SslGetMaximumKeySize=P_SslGetMaximumKeySize
-    SslGetDefaultIssuers=P_SslGetDefaultIssuers
-    SslEmptyCache=P_SslEmptyCache
-    CeTlsVersion
+    AcceptSecurityContext=P_AcceptSecurityContext @1
+    AcquireCredentialsHandleA=P_AcquireCredentialsHandleA @2
+    AcquireCredentialsHandleW=P_AcquireCredentialsHandleW @3
+    ApplyControlToken=P_ApplyControlToken @4
+    CompleteAuthToken=P_CompleteAuthToken @5
+    DeleteSecurityContext=P_DeleteSecurityContext @6
+    EnumerateSecurityPackagesA=P_EnumerateSecurityPackagesA @7
+    EnumerateSecurityPackagesW=P_EnumerateSecurityPackagesW @8
+    FreeContextBuffer=P_FreeContextBuffer @9
+    FreeCredentialsHandle=P_FreeCredentialsHandle @10
+    ImpersonateSecurityContext=P_NoContextOp @11
+    InitSecurityInterfaceA=P_InitSecurityInterfaceA @12
+    InitSecurityInterfaceW=P_InitSecurityInterfaceW @13
+    InitializeSecurityContextA=P_InitializeSecurityContextA @14
+    InitializeSecurityContextW=P_InitializeSecurityContextW @15
+    CeTlsOrdinal16=P_Ordinal16 @16 NONAME
+    MakeSignature=P_MakeSignature @17
+    QueryContextAttributesA=P_QueryContextAttributesA @18
+    QueryContextAttributesW=P_QueryContextAttributesW @19
+    QueryCredentialsAttributesA=P_QueryCredentialsAttributesA @20
+    QueryCredentialsAttributesW=P_QueryCredentialsAttributesW @21
+    QuerySecurityContextToken=P_QuerySecurityContextToken @22
+    QuerySecurityPackageInfoA=P_QuerySecurityPackageInfoA @23
+    QuerySecurityPackageInfoW=P_QuerySecurityPackageInfoW @24
+    RevertSecurityContext=P_NoContextOp @25
+    CeTlsOrdinal26=P_Ordinal26 @26 NONAME
+    SealMessage=P_EncryptMessage @27
+    CeTlsOrdinal28=P_Ordinal28 @28 NONAME
+    SslCrackCertificate=P_SslCrackCertificate @29
+    SslEmptyCache=P_SslEmptyCache @30
+    SslFreeCertificate=P_SslFreeCertificate @31
+    SslGetDefaultIssuers=P_SslGetDefaultIssuers @32
+    SslGetMaximumKeySize=P_SslGetMaximumKeySize @33
+    CeTlsOrdinal34=P_Ordinal34 @34 NONAME
+    CeTlsOrdinal35=P_Ordinal35 @35 NONAME
+    UnsealMessage=P_DecryptMessage @36
+    VerifySignature=P_VerifySignature @37
+    EncryptMessage=P_EncryptMessage @38
+    DecryptMessage=P_DecryptMessage @39
+    CeTlsVersion @40
