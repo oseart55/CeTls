@@ -27,7 +27,7 @@
 #include <stdio.h>
 #include <string.h>
 
-#define VERSION "1.0.8"
+#define VERSION "1.0.9"
 #define TITLE L"CeTls"
 #define TARGET L"\\Windows\\schannel.dll"
 #define CLEANUP_EXE L"\\Windows\\CeTlsCleanup.exe"
@@ -38,12 +38,14 @@
 #define FILE_ATTRIBUTE_INROM 0x00000040
 #endif
 
-static WCHAR g_dir[MAX_PATH], g_log[MAX_PATH], g_dll[MAX_PATH], g_self[MAX_PATH];
+WCHAR g_dir[MAX_PATH];
+static WCHAR g_log[MAX_PATH], g_dll[MAX_PATH], g_self[MAX_PATH];
 static int g_quiet;
+int moddump(void);   /* moddump.c */
 
 /* ---- log (same file and mutex as the DLL) --------------------------------------- */
 
-static void logline(const char* fmt, ...)
+void logline(const char* fmt, ...)
 {
     char line[600];
     int n, m;
@@ -446,6 +448,7 @@ static int romdump(void)
         logline("[rom] skipped: the schannel.dll in use isn't the ROM one");
         return 0;
     }
+    moddump();
     t = (SspiTable*)init();
     memset(&sc, 0, sizeof(sc));
     sc.dwVersion = SCHANNEL_CRED_VERSION;
@@ -539,8 +542,8 @@ static void run_romdump(void)
     PROCESS_INFORMATION pi;
     memset(&pi, 0, sizeof(pi));
     if (!CreateProcess(g_self, L"/romdump", NULL, NULL, FALSE, 0, NULL, NULL, NULL, &pi)) return;
-    if (WaitForSingleObject(pi.hProcess, 60000) == WAIT_TIMEOUT) {
-        logline("[rom] didn't finish in a minute - ending it");
+    if (WaitForSingleObject(pi.hProcess, 300000) == WAIT_TIMEOUT) {
+        logline("[rom] didn't finish in five minutes - ending it");
         TerminateProcess(pi.hProcess, 0);
     }
     CloseHandle(pi.hThread);

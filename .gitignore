@@ -28,3 +28,7 @@ CeTls.log
 SchShadow.log
 SchStub.log
 RootTest.log
+
+# ROM code copied off the device by CeTls 1.0.9. Microsoft's code: never commit it.
+CeTls-dump.txt
+CeTls-*.bin

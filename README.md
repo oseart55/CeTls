@@ -108,7 +108,17 @@ already uses.
   on a TLS 1.2-capable connection didn't work.) 1.0.8's test repeats
   howsmyssl with the certificate built three other ways (standalone leaf,
   leaf-only store, ROM-like store) and over a real TLS 1.0 connection, and
-  logs crypt32's own reading of the names.
+  logs crypt32's own reading of the names. Its log: every variant still
+  fails the name check, including the TLS 1.0 one and a certificate context
+  built to match the ROM's in every way the log can see, and crypt32 reads
+  the names correctly (www.google.com fails with both its DNS name and CN
+  equal to the host). So the check doesn't depend on the certificate data,
+  the store, or the protocol. 1.0.9 stops guessing: on its first run, while
+  the ROM SChannel is active, CeTls.exe copies the ROM's wininet, schannel,
+  secur32 and crypt32 code and the import tables WinINet uses into
+  `CeTls-dump.txt` and `CeTls-*.bin` next to the exe, to read WinINet's own
+  check offline. These are Microsoft's code from the device: keep them out
+  of public repositories (they are in `.gitignore`).
 
 ## CeTls itself
 
