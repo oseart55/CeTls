@@ -19,3 +19,6 @@ Windows Mobile 6 Professional SDK*/
 *.old
 *.bak
 *.orig
+
+# Spy logs: host names the device connected to. Never commit them.
+CeTlsSpy*.log

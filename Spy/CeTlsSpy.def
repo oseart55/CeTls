@@ -1,0 +1,4 @@
+LIBRARY CeTlsSpy
+EXPORTS
+    WSPStartup
+    CeTlsSpyVersion
