@@ -40,6 +40,13 @@ typedef struct { DWORD dwVersion, cCreds; void* paCred; HCERTSTORE hRootStore; D
                  DWORD cSupportedAlgs; ALG_ID* palgSupportedAlgs; DWORD grbitEnabledProtocols, dwMinimumCipherStrength,
                  dwMaximumCipherStrength, dwSessionLifespan, dwFlags, reserved; } SCHANNEL_CRED;
 
+typedef struct { DWORD dwLowDateTime, dwHighDateTime; } FILETIME;
+typedef struct { DWORD Type; DWORD cbKey; BYTE pKey[1]; } PctPublicKey;
+typedef struct { DWORD Version; DWORD SerialNumber[4]; ALG_ID SignatureAlgorithm; FILETIME ValidFrom, ValidUntil;
+                 char* pszIssuer; char* pszSubject; PctPublicKey* pPublicKey; } X509Certificate;
+#define ERROR_INVALID_PARAMETER 87
+#define ERROR_NOT_ENOUGH_MEMORY 8
+
 /* the parts of a certificate context the test looks at */
 typedef struct { DWORD dwCertEncodingType; BYTE* pbCertEncoded; DWORD cbCertEncoded; void* pCertInfo; HCERTSTORE hCertStore; } CERT_CONTEXT;
 typedef const CERT_CONTEXT* PCCERT_CONTEXT;
