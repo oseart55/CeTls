@@ -22,7 +22,7 @@
 #include <string.h>
 #include "isrgx1.h"
 
-#define VERSION "1.1"
+#define VERSION "1.2"
 #define TITLE L"RootTest"
 #define REGKEY L"Software\\CeTls\\Roots"
 
@@ -66,10 +66,10 @@ static void logline(const char* fmt, ...)
 
 static const char* a8(const WCHAR* w)
 {
-    static char b[2][300];
+    static char b[4][300];
     static int k = 0;
     char* o = b[k];
-    k ^= 1;
+    k = (k + 1) & 3;
     if (w == NULL) return "(null)";
     WideCharToMultiByte(CP_ACP, 0, w, -1, o, 300, NULL, NULL);
     return o;
@@ -156,7 +156,7 @@ static const char* inet_error(DWORD e);
 /* host, port, path */
 static const struct { const WCHAR* host; INTERNET_PORT port; const WCHAR* path; } SITES[] = {
     { L"www.howsmyssl.com", 443, L"/a/check" },  /* worked with the ROM TLS before: what does a trusted one look like? */
-    { L"tls-v1-0.badssl.com", 1010, L"/" },     /* TLS 1.0 only, failed on trust */
+    { L"tls-v1-0.badssl.com", 1010, L"/" },     /* TLS 1.0 only; its certificate expired in 2018 */
     { L"tls-v1-1.badssl.com", 1011, L"/" },     /* TLS 1.1 only: expected to fail (no TLS 1.1 in ROM) */
     { NULL, 0, NULL }
 };
@@ -180,6 +180,36 @@ static void log_ft(const char* what, FILETIME ft)
         logline("      %s %04d-%02d-%02d", what, st.wYear, st.wMonth, st.wDay);
 }
 
+/* CE's WinINet fills INTERNET_CERTIFICATE_INFO with ANSI strings, although the
+ * header says LPTSTR. Accept either; multi-line names become one line. */
+static const char* cistr(const void* p)
+{
+    static char b[4][300];
+    static int k = 0;
+    const char* c = (const char*)p;
+    char* o = b[k];
+    int i, n = 0;
+    k = (k + 1) & 3;
+    if (p == NULL) return "?";
+    if (c[0] != 0 && c[1] != 0) {                       /* narrow */
+        for (i = 0; c[i] && n < 296; i++) {
+            if (c[i] == '\r') continue;
+            if (c[i] == '\n') { o[n++] = ';'; o[n++] = ' '; continue; }
+            o[n++] = c[i];
+        }
+    } else {                                            /* wide */
+        const WCHAR* w = (const WCHAR*)p;
+        for (i = 0; w[i] && n < 296; i++) {
+            if (w[i] == L'\r') continue;
+            if (w[i] == L'\n') { o[n++] = ';'; o[n++] = ' '; continue; }
+            o[n++] = w[i] < 128 ? (char)w[i] : '?';
+        }
+    }
+    while (n > 0 && (o[n - 1] == ' ' || o[n - 1] == ';')) n--;
+    o[n] = 0;
+    return n ? o : "?";
+}
+
 static void log_cert(HINTERNET req)
 {
     INTERNET_CERTIFICATE_INFO ci;
@@ -189,14 +219,13 @@ static void log_cert(HINTERNET req)
         logline("      (no certificate details: %lu)", GetLastError());
         return;
     }
-    logline("      subject: %s", ci.lpszSubjectInfo ? a8(ci.lpszSubjectInfo) : "?");
-    logline("      issuer:  %s", ci.lpszIssuerInfo ? a8(ci.lpszIssuerInfo) : "?");
+    if (ci.lpszSubjectInfo == NULL && ci.dwKeySize == 0) { logline("      (no certificate: the handshake didn't get that far)"); return; }
+    logline("      subject: %s", cistr(ci.lpszSubjectInfo));
+    logline("      issuer:  %s", cistr(ci.lpszIssuerInfo));
     log_ft("valid from", ci.ftStart);
     log_ft("valid to  ", ci.ftExpiry);
     logline("      protocol %s, signature %s, encryption %s, %lu-bit",
-            ci.lpszProtocolName ? a8(ci.lpszProtocolName) : "?",
-            ci.lpszSignatureAlgName ? a8(ci.lpszSignatureAlgName) : "?",
-            ci.lpszEncryptionAlgName ? a8(ci.lpszEncryptionAlgName) : "?", ci.dwKeySize);
+            cistr(ci.lpszProtocolName), cistr(ci.lpszSignatureAlgName), cistr(ci.lpszEncryptionAlgName), ci.dwKeySize);
     if (ci.lpszSubjectInfo) LocalFree(ci.lpszSubjectInfo);
     if (ci.lpszIssuerInfo) LocalFree(ci.lpszIssuerInfo);
     if (ci.lpszProtocolName) LocalFree(ci.lpszProtocolName);

@@ -35,8 +35,12 @@ already uses.
   policy allows unsigned code.
 - **The root store is out of date.** 30 roots, 14 expired, none signed with
   SHA-256, so modern certificates can't be verified even over TLS 1.0.
-- **Trust, not the handshake, fails on TLS 1.0 servers:** with certificate
-  checks off, a TLS 1.0-only server works.
+- **The handshake, not trust, is the main problem.** WinINet's own check
+  trusts a current 90-day certificate (howsmyssl.com), and crypt32 verifies
+  SHA-256 signatures (RootTest). Servers that need TLS 1.2, like
+  `api.github.com`, fail in the handshake (12157). (The TLS 1.0 test server
+  `tls-v1-0.badssl.com:1010` fails on trust only because its certificate
+  expired in 2018; it's no use for testing trust.)
 - **The built-in TLS** offers only RSA key exchange with AES-CBC, RC4, DES,
   3DES and export ciphers (no ECDHE). Servers that require TLS 1.1+ fail.
 
