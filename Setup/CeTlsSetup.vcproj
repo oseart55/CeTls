@@ -205,6 +205,10 @@
 				RelativePath=".\setup.c"
 				>
 			</File>
+			<File
+				RelativePath=".\roots.c"
+				>
+			</File>
 		</Filter>
 	</Files>
 	<Globals>

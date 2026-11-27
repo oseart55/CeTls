@@ -38,10 +38,13 @@
 
 static WCHAR g_dir[MAX_PATH], g_log[MAX_PATH], g_dll[MAX_PATH], g_self[MAX_PATH];
 static int g_quiet;
+int roots_missing(void);      /* roots.c */
+int roots_add(void);
+int roots_remove(void);
 
 /* ---- log (same file and mutex as the DLL) --------------------------------------- */
 
-static void logline(const char* fmt, ...)
+void logline(const char* fmt, ...)
 {
     char line[600];
     int n, m;
@@ -327,11 +330,31 @@ static int child_test(void)
     return ok;
 }
 
+/* Root certificates: adds the current ones the device lacks, once the user has
+ * agreed to it (HKLM\Software\CeTls "Roots" = 1). Quiet runs never ask. */
+static void offer_roots(void)
+{
+    WCHAR msg[700];
+    int n = roots_missing();
+    if (n <= 0) return;
+    if (reg_get_dword(L"Roots") == 1) { roots_add(); return; }
+    if (g_quiet) return;
+    _snwprintf(msg, 699,
+        L"This device is missing %d of the current root certificates (the authorities that vouch for websites; "
+        L"Mozilla's list). Sites that rely on them, such as api.github.com, fail the certificate check.\r\n\r\n"
+        L"Add them? Uninstalling CeTls removes exactly these again.", n);
+    msg[699] = 0;
+    if (say(msg, MB_YESNO | MB_ICONQUESTION) != IDYES) { logline("roots: %d missing; not added (declined)", n); return; }
+    reg_set_dword(L"Roots", 1);
+    roots_add();
+}
+
 /* Runs the test in a fresh process (so it loads the new schannel.dll). Returns sites that worked. */
 static int run_test(void)
 {
     PROCESS_INFORMATION pi;
     DWORD code = 0;
+    offer_roots();
     memset(&pi, 0, sizeof(pi));
     if (!CreateProcess(g_self, L"/test", NULL, NULL, FALSE, 0, NULL, NULL, NULL, &pi)) {
         logline("couldn't start the test (%lu)", GetLastError());
@@ -403,8 +426,17 @@ static int make_cleanup_at_startup(void)
     return 1;
 }
 
-/* 1 removed, 2 removed at the next soft reset, 0 failed */
+static int uninstall_dll(void);
+
+/* 1 removed, 2 removed at the next soft reset, 0 failed. Takes out the roots CeTls added too. */
 static int uninstall(void)
+{
+    int u = uninstall_dll();
+    if (u) { roots_remove(); reg_set_dword(L"Roots", 0); }
+    return u;
+}
+
+static int uninstall_dll(void)
 {
     int st = state();
     if (st == ST_ROM || st == ST_MISSING) {
@@ -449,7 +481,7 @@ static void report_test(int ok, int asked_keep)
     WCHAR msg[700];
     if (ok < 0) { say(L"Couldn't run the test.", MB_OK | MB_ICONERROR); return; }
     _snwprintf(msg, 699, L"%d of 5 test sites worked through CeTls.\r\n\r\nDetails are in %s.%s", ok, g_log,
-               asked_keep ? L"\r\n\r\nKeep CeTls installed? (No puts the original back.)" : L"");
+               asked_keep ? L"\r\n\r\nKeep CeTls installed? (No puts the original back, and removes the root certificates it added.)" : L"");
     msg[699] = 0;
     if (!asked_keep) { say(msg, MB_OK | MB_ICONINFORMATION); return; }
     if (say(msg, MB_YESNO | (ok > 0 ? MB_ICONQUESTION : MB_ICONEXCLAMATION) | (ok > 0 ? MB_DEFBUTTON1 : MB_DEFBUTTON2)) == IDNO) {
@@ -495,6 +527,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPWSTR cmd, int show)
             if (!install())
                 logline("refresh: the old copy is in use; soft-reset, then open CeTls to install the new one");
         }
+        if (st == ST_OURS_OLDER || st == ST_OURS_CURRENT) offer_roots();   /* quiet: only if agreed before */
         return 0;
     }
 
