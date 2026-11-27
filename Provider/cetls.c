@@ -40,8 +40,8 @@
 #include <wolfssl/error-ssl.h>
 #include <wolfssl/wolfcrypt/error-crypt.h>
 
-#define CETLS_VERSION 0x00010007          /* 1.0.7 */
-#define CETLS_VERSION_TEXT "1.0.7"
+#define CETLS_VERSION 0x00010008          /* 1.0.8 */
+#define CETLS_VERSION_TEXT "1.0.8"
 
 #define CRED_MAGIC 0x43544c43             /* 'CTLC' */
 #define CTX_MAGIC  0x43544c58             /* 'CTLX' */
@@ -77,7 +77,7 @@
 static const char PACKAGE_A[] = "Microsoft Unified Security Protocol Provider";
 static const WCHAR PACKAGE_W[] = L"Microsoft Unified Security Protocol Provider";
 static const char COMMENT_A[] = "CeTls " CETLS_VERSION_TEXT " (wolfSSL)";
-static const WCHAR COMMENT_W[] = L"CeTls " L"1.0.7" L" (wolfSSL)";
+static const WCHAR COMMENT_W[] = L"CeTls " L"1.0.8" L" (wolfSSL)";
 
 /* RSA-authenticated suites only (see user_settings.h), strongest first; static
  * RSA and CBC last, for old servers. */
@@ -106,6 +106,7 @@ typedef struct {
     DWORD outLen, outCap;
     BYTE* plain;              /* MAX_PLAIN scratch for DecryptMessage */
     int chainLogged;
+    DWORD certMode;           /* diagnostics: how the certificate is built (CertMode) */
     HCERTSTORE store;         /* the server's chain, kept open for the connection's life */
     DWORD attrsSeen[4];       /* trace: which QueryContextAttributes calls were logged */
     int encLogged, decLogged; /* trace: first Encrypt/Decrypt layout logged */
@@ -115,6 +116,7 @@ typedef struct {
 
 static CRITICAL_SECTION g_lock;
 static WOLFSSL_CTX* g_ctx;
+static WOLFSSL_CTX* g_ctx10;              /* diagnostics: TLS 1.0 only (ForceTls10) */
 static int g_inited;
 static WCHAR g_log[MAX_PATH];
 static char g_proc[40];
@@ -243,6 +245,13 @@ static int init_wolfssl(void)
                     logline("setting the cipher list failed - using wolfSSL's defaults");
                 wolfSSL_CTX_SetIORecv(g_ctx, recv_cb);
                 wolfSSL_CTX_SetIOSend(g_ctx, send_cb);
+                g_ctx10 = wolfSSL_CTX_new(wolfTLSv1_client_method());
+                if (g_ctx10) {
+                    wolfSSL_CTX_set_verify(g_ctx10, WOLFSSL_VERIFY_NONE, NULL);
+                    wolfSSL_CTX_set_cipher_list(g_ctx10, CIPHERS);
+                    wolfSSL_CTX_SetIORecv(g_ctx10, recv_cb);
+                    wolfSSL_CTX_SetIOSend(g_ctx10, send_cb);
+                }
             } else
                 logline("wolfSSL_CTX_new failed");
         } else
@@ -589,14 +598,17 @@ static SECURITY_STATUS isc(PCredHandle cred, PCtxtHandle ctx, const char* target
         if (c == NULL) return SEC_E_INSUFFICIENT_MEMORY;
         c->magic = CTX_MAGIC;
         c->started = GetTickCount();
-        c->ssl = wolfSSL_new(g_ctx);
+        {
+            int tls10 = reg_dword(L"ForceTls10") && g_ctx10;   /* diagnostics: CeTls.exe's test sets these briefly */
+            c->certMode = reg_dword(L"CertMode");
+            c->ssl = wolfSSL_new(tls10 ? g_ctx10 : g_ctx);
+            if (tls10) logline("%s: TLS 1.0 only (ForceTls10)", target ? target : "?");
+            if (c->certMode) logline("%s: certificate mode %lu (CertMode)", target ? target : "?", c->certMode);
+        }
         if (c->ssl == NULL) { logline("wolfSSL_new failed"); free_ctx(c); return SEC_E_INSUFFICIENT_MEMORY; }
         wolfSSL_SetIOReadCtx(c->ssl, c);
         wolfSSL_SetIOWriteCtx(c->ssl, c);
-        if (reg_dword(L"ForceTls10")) {                 /* diagnostics only: CeTls.exe's test sets it briefly */
-            wolfSSL_SetVersion(c->ssl, WOLFSSL_TLSV1);
-            logline("%s: TLS 1.0 forced (HKLM\\Software\\CeTls ForceTls10)", target ? target : "?");
-        }
+
         if (target && target[0]) {
             strncpy(c->host, target, sizeof(c->host) - 1);
             if (!is_ip_literal(c->host))
@@ -1042,7 +1054,7 @@ static void log_chain(Ctx* c, WOLFSSL_X509_CHAIN* sent, int count)
     PCCERT_CONTEXT x = NULL, certs[8];
     int i, j, n = 0;
     (void)sent;
-    while ((x = CertEnumCertificatesInStore(c->store, x)) != NULL && n < 8)
+    while ((x = CertEnumCertificatesInStore(c->leaf->hCertStore, x)) != NULL && n < 8)
         certs[n++] = CertDuplicateCertificateContext(x);
     if (x) CertFreeCertificateContext(x);
     logline("%s: the server sent %d certificate(s); the store lists %d, in this order:", c->host, count, n);
@@ -1058,6 +1070,13 @@ static void log_chain(Ctx* c, WOLFSSL_X509_CHAIN* sent, int count)
                 issuerSent ? "is one of the others" : "not sent (must be in the device's stores)");
     }
     for (i = 0; i < n; i++) CertFreeCertificateContext(certs[i]);
+    {   /* crypt32's own reading of the names, as a name check would use it */
+        char dns[160], cn[160];
+        dns[0] = cn[0] = 0;
+        CertGetNameStringA(c->leaf, CERT_NAME_DNS_TYPE, 0, NULL, dns, sizeof(dns));
+        CertGetNameStringA(c->leaf, CERT_NAME_ATTR_TYPE, 0, (void*)szOID_COMMON_NAME, cn, sizeof(cn));
+        logline("%s:   crypt32 names: DNS \"%s\", CN \"%s\"; encoding 0x%lx", c->host, dns, cn, c->leaf->dwCertEncodingType);
+    }
     chain_verdict(c, "as handed to WinINet", c->leaf);
     ssl_policy(c, c->leaf);
 }
@@ -1112,12 +1131,39 @@ static SECURITY_STATUS remote_cert(Ctx* c, PCCERT_CONTEXT* out)
     /* A memory store with the whole chain, so the caller's chain building finds
      * the intermediates. It stays open until the connection is deleted: on CE,
      * closing it early may lose everything but the leaf. */
+    if (c->certMode == 1) {                 /* diagnostics: a standalone leaf, no store of ours */
+        const BYTE* der = wolfSSL_get_chain_cert(chain, 0);
+        int len = wolfSSL_get_chain_length(chain, 0);
+        leaf = der ? CertCreateCertificateContext(X509_ASN_ENCODING, der, (DWORD)len) : NULL;
+        if (leaf == NULL) return SEC_E_INTERNAL_ERROR;
+        c->leaf = leaf;
+        remember_leaf(leaf->pbCertEncoded, leaf->cbCertEncoded, c->host);
+#ifndef CETLS_HOST_TEST
+        if (!c->chainLogged) { c->chainLogged = 1; log_chain(c, chain, count); }
+#endif
+        *out = CertDuplicateCertificateContext(leaf);
+        return SEC_E_OK;
+    }
     st = CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0, 0, NULL);
     if (st == NULL) return SEC_E_INSUFFICIENT_MEMORY;
+    if (c->certMode == 3) {                 /* diagnostics: as close to the ROM as possible */
+        for (i = 0; i < count; i++) {
+            const BYTE* der = wolfSSL_get_chain_cert(chain, i);
+            int len = wolfSSL_get_chain_length(chain, i);
+            PCCERT_CONTEXT x = NULL;
+            BYTE hash[20];
+            DWORD hl = sizeof(hash);
+            if (der == NULL || len <= 0) continue;
+            if (CertAddEncodedCertificateToStore(st, X509_ASN_ENCODING, der, (DWORD)len, CERT_STORE_ADD_ALWAYS, &x) && x) {
+                CertGetCertificateContextProperty(x, CERT_SHA1_HASH_PROP_ID, hash, &hl);
+                if (i == 0) leaf = x; else CertFreeCertificateContext(x);
+            }
+        }
+    } else
     /* Added last-to-first: CE's memory store lists the newest first, so the
-     * server's own certificate comes first when the store is enumerated, as
-     * WinINet's own name check seems to expect. */
-    for (i = count - 1; i >= 0; i--) {
+     * server's own certificate comes first when the store is enumerated.
+     * (CertMode 2, diagnostics: the leaf only.) */
+    for (i = c->certMode == 2 ? 0 : count - 1; i >= 0; i--) {
         const BYTE* der = wolfSSL_get_chain_cert(chain, i);
         int len = wolfSSL_get_chain_length(chain, i);
         if (der == NULL || len <= 0) continue;

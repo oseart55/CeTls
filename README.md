@@ -102,7 +102,13 @@ already uses.
   `SslCrackCertificate` or any unknown ordinal, so that wasn't it. 1.0.7
   logs the first call to every entry point, returns the ROM's exact context
   attributes (0x11c, no stream bit), and its test repeats howsmyssl with
-  CeTls forced to TLS 1.0, to see whether the name check depends on it.
+  CeTls forced to TLS 1.0, to see whether the name check depends on it. Its log: WinINet calls nothing beyond the
+  table functions already traced, and asks only for 0x53, 0x5a and 0x4 - so
+  its name check works on the certificate context itself. (Forcing TLS 1.0
+  on a TLS 1.2-capable connection didn't work.) 1.0.8's test repeats
+  howsmyssl with the certificate built three other ways (standalone leaf,
+  leaf-only store, ROM-like store) and over a real TLS 1.0 connection, and
+  logs crypt32's own reading of the names.
 
 ## CeTls itself
 

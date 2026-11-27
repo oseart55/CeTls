@@ -27,7 +27,7 @@
 #include <stdio.h>
 #include <string.h>
 
-#define VERSION "1.0.7"
+#define VERSION "1.0.8"
 #define TITLE L"CeTls"
 #define TARGET L"\\Windows\\schannel.dll"
 #define CLEANUP_EXE L"\\Windows\\CeTlsCleanup.exe"
@@ -336,22 +336,29 @@ static int child_test(void)
         }
         close_site(con, req);
     }
-    /* Diagnostics: the first site again with CeTls forced to TLS 1.0 (what the ROM
-     * SChannel negotiates), to see whether WinINet's name check depends on it. */
+    /* Diagnostics: the first site again with CeTls building the certificate it hands
+     * WinINet in other ways, and over TLS 1.0 (what the ROM SChannel negotiates), to
+     * find what WinINet's own name check depends on. Registry switches, test only. */
     {
-        HINTERNET con, req;
-        DWORD e;
-        reg_set_dword(L"ForceTls10", 1);
-        e = send_site(inet, 0, 0, &con, &req);
-        reg_set_dword(L"ForceTls10", 0);
-        logline("[test] https://%s%s with CeTls forced to TLS 1.0: %s %lu", a8(SITES[0].host), a8(SITES[0].path),
-                e == 0 ? "OK" : "FAILED, error", e);
-        if (req && is_cert_error(e)) {
-            DWORD flags = 0, len = sizeof(flags);
-            InternetQueryOption(req, INTERNET_OPTION_SECURITY_FLAGS, &flags, &len);
-            logline("[test]   WinINet security flags 0x%08lx", flags);
+        static const struct { const WCHAR* value; DWORD v; const char* what; } VARIANTS[] = {
+            { L"CertMode", 1, "a standalone leaf, no store" },
+            { L"CertMode", 2, "a store with only the leaf" },
+            { L"CertMode", 3, "closest to the ROM (X509 only, ROM order, hashes set)" },
+            { L"ForceTls10", 1, "TLS 1.0" },
+            { NULL, 0, NULL } };
+        int k;
+        for (k = 0; VARIANTS[k].value; k++) {
+            HINTERNET con, req;
+            DWORD e, flags = 0, len = sizeof(flags);
+            reg_set_dword(VARIANTS[k].value, VARIANTS[k].v);
+            e = send_site(inet, 0, 0, &con, &req);
+            reg_set_dword(VARIANTS[k].value, 0);
+            if (req) InternetQueryOption(req, INTERNET_OPTION_SECURITY_FLAGS, &flags, &len);
+            logline("[test] variant (%s): %s %lu, WinINet security flags 0x%08lx%s", VARIANTS[k].what,
+                    e == 0 ? "OK" : "FAILED, error", e, flags,
+                    (flags & 0x02000000) ? " - name doesn't match" : e == 0 || is_cert_error(e) ? " - name OK" : "");
+            close_site(con, req);
         }
-        close_site(con, req);
     }
     InternetCloseHandle(inet);
     logline("[test] %d of %d sites worked", ok, i);

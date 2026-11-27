@@ -165,6 +165,12 @@ static inline BOOL CertAddEncodedCertificateToStore(HCERTSTORE st, DWORD enc, co
     }
     return TRUE;
 }
+#define CERT_SHA1_HASH_PROP_ID 3
+static inline PCCERT_CONTEXT CertCreateCertificateContext(DWORD enc, const BYTE* der, DWORD len)
+{ PCCERT_CONTEXT c = NULL; HCERTSTORE st = CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0, 0, NULL);
+  CertAddEncodedCertificateToStore(st, enc, der, len, CERT_STORE_ADD_ALWAYS, &c); return c; }
+static inline BOOL CertGetCertificateContextProperty(PCCERT_CONTEXT c, DWORD id, void* v, DWORD* n)
+{ (void)c; (void)id; (void)v; (void)n; return FALSE; }
 static inline BOOL CertCloseStore(HCERTSTORE st, DWORD f) { (void)f; free(st); return TRUE; }
 static inline PCCERT_CONTEXT CertDuplicateCertificateContext(PCCERT_CONTEXT c)
 { CERT_CONTEXT* d = (CERT_CONTEXT*)malloc(sizeof(*d)); *d = *c; d->pbCertEncoded = (BYTE*)malloc(c->cbCertEncoded);
