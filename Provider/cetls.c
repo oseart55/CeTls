@@ -264,8 +264,10 @@ static int init_wolfssl(void)
                     logline("allowing TLS 1.0 failed - TLS 1.1 and 1.2 only");
                 if (wolfSSL_CTX_set_cipher_list(g_ctx, CIPHERS) != WOLFSSL_SUCCESS)
                     logline("setting the cipher list failed - using wolfSSL's defaults");
-                if (reg_dword(L"NoTls13") && wolfSSL_CTX_SetMaxVersion(g_ctx, WOLFSSL_TLSV1_2) == WOLFSSL_SUCCESS)
+                if (reg_dword(L"NoTls13")) {
+                    wolfSSL_CTX_set_options(g_ctx, WOLFSSL_OP_NO_TLSv1_3);
                     logline("TLS 1.3 off (NoTls13)");
+                }
                 /* Only RSA signature algorithms: servers that also have an ECDSA
                  * certificate then send their RSA one, which crypt32 can check. */
                 if (g_ctx->suites)

@@ -40,7 +40,7 @@ run() {  # name, server options, seed, read size, pad to 16 KB?, token buffers?,
   openssl s_server -accept 4434 -cert $cert.crt -key $cert.key -cert_chain ca.crt -WWW -quiet $2 >/dev/null 2>&1 &
   sp=$!; sleep 0.6
   out=$(PAD=$5 TOKENBUF=$6 RESUME=$7 timeout 60 ./client localhost 4434 /big.txt $3 $4 got.bin 2>&1 || true)
-  [ -n "$7" ] && { echo "$out" | grep -q "^cetls: localhost: .*resumed" || { echo "  (not resumed)"; fails=$((fails+1)); }; }
+  [ "$7" = 1 ] && { echo "$out" | grep -q "^cetls: localhost: .*resumed" || { echo "  (not resumed)"; fails=$((fails+1)); }; }
   [ -f leaf.der ] && { openssl x509 -inform der -in leaf.der -noout -text | grep -q rsaEncryption || { echo "  (not the RSA certificate)"; fails=$((fails+1)); }; rm -f leaf.der; }
   kill $sp 2>/dev/null; wait $sp 2>/dev/null || true
   hs=$(echo "$out" | sed -n 's/^cetls: localhost: \([^(]*\).*/\1/p' | head -1)
@@ -73,6 +73,14 @@ run "TLS 1.3 P-256 only"     "-tls1_3 -groups P-256"                29 900
 run "TLS 1.3 resumed"        ""                                     30 700   "" "" 1
 run "TLS 1.2 resumed"        "-tls1_2"                              31 700   "" "" 1
 run "TLS 1.2 ticket off"     "-tls1_2 -no_ticket"                   32 700   "" "" 1
+export CETLS_NoTls13=1
+run "TLS 1.3 off (NoTls13)"  ""                                     33 900
+echo "$out" | grep -q "^cetls: localhost: TLSv1.2" || { echo "  (NoTls13 didn't keep it to TLS 1.2)"; fails=$((fails+1)); }
+unset CETLS_NoTls13
+export CETLS_NoResume=1
+run "no resumption (NoResume)" ""                                   34 900  "" "" 2
+echo "$out" | grep -q "resumed" && { echo "  (NoResume still resumed)"; fails=$((fails+1)); }
+unset CETLS_NoResume
 run "ECDSA only (refuse)"    ""                                     23 1500  "" "" "" ec
 rm -rf "$T"
 [ $fails -eq 0 ] && echo "all passed" || { echo "$fails FAILED"; exit 1; }

@@ -116,8 +116,23 @@ static inline void LeaveCriticalSection(CRITICAL_SECTION* c) { pthread_mutex_unl
 static inline void* LocalAlloc(int f, size_t n) { return f & LPTR ? calloc(1, n) : malloc(n); }
 static inline void* LocalFree(void* p) { free(p); return NULL; }
 static inline DWORD GetTickCount(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (DWORD)(t.tv_sec * 1000 + t.tv_nsec / 1000000); }
-static inline long RegOpenKeyEx(HKEY a, const WCHAR* b, int c, int d, HKEY* e) { (void)a; (void)b; (void)c; (void)d; (void)e; return 2; }
-static inline long RegQueryValueEx(HKEY a, const WCHAR* b, void* c, DWORD* d, BYTE* e, DWORD* f) { (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; return 2; }
+/* The registry: HKLM\Software\CeTls DWORDs come from CETLS_<name> environment variables. */
+static inline long RegOpenKeyEx(HKEY a, const WCHAR* b, int c, int d, HKEY* e) { (void)a; (void)b; (void)c; (void)d; (void)e; return 0; }
+static inline long RegQueryValueEx(HKEY a, const WCHAR* b, void* c, DWORD* d, BYTE* e, DWORD* f)
+{
+    char name[80] = "CETLS_";
+    int i;
+    const char* v;
+    (void)a; (void)c;
+    for (i = 0; b[i] && i < 70; i++) name[6 + i] = (char)b[i];
+    name[6 + i] = 0;
+    v = getenv(name);
+    if (v == NULL || e == NULL || f == NULL || *f < 4) return 2;
+    if (d) *d = REG_DWORD;
+    *(DWORD*)e = (DWORD)atol(v);
+    *f = 4;
+    return 0;
+}
 static inline long RegCloseKey(HKEY a) { (void)a; return 0; }
 static inline DWORD GetModuleFileName(void* m, WCHAR* b, DWORD n) { (void)m; wcsncpy(b, L"\\test\\harness.exe", n); return 1; }
 static inline int WideCharToMultiByte(int cp, int f, const WCHAR* w, int n, char* o, int on, void* a, void* b)
