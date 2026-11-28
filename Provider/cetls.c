@@ -41,8 +41,8 @@
 #include <wolfssl/wolfcrypt/error-crypt.h>
 #include <wolfssl/internal.h>        /* InitSuitesHashSigAlgo: RSA-only signature algorithms */
 
-#define CETLS_VERSION 0x00010200          /* 1.2.0 */
-#define CETLS_VERSION_TEXT "1.2.0"
+#define CETLS_VERSION 0x00010201          /* 1.2.1 */
+#define CETLS_VERSION_TEXT "1.2.1"
 
 #define CRED_MAGIC 0x43544c43             /* 'CTLC' */
 #define CTX_MAGIC  0x43544c58             /* 'CTLX' */
@@ -78,7 +78,7 @@
 static const char PACKAGE_A[] = "Microsoft Unified Security Protocol Provider";
 static const WCHAR PACKAGE_W[] = L"Microsoft Unified Security Protocol Provider";
 static const char COMMENT_A[] = "CeTls " CETLS_VERSION_TEXT " (wolfSSL)";
-static const WCHAR COMMENT_W[] = L"CeTls " L"1.2.0" L" (wolfSSL)";
+static const WCHAR COMMENT_W[] = L"CeTls " L"1.2.1" L" (wolfSSL)";
 
 /* RSA-authenticated suites only (see user_settings.h), strongest first; static
  * RSA and CBC last, for old servers. */
@@ -115,6 +115,15 @@ typedef struct {
     int encLogged, decLogged; /* trace: first Encrypt/Decrypt layout logged */
     PCCERT_CONTEXT leaf;
     DWORD started;            /* GetTickCount at the first call */
+    /* Input held across calls (see decrypt2): bytes already processed that the
+     * caller may hand over again, the start of a record the caller dropped, and
+     * plaintext that came with the handshake's last flight. */
+    BYTE* skip;
+    DWORD skipLen;
+    BYTE* tail;
+    DWORD tailLen;
+    BYTE* early;
+    DWORD earlyLen;
 } Ctx;
 
 static CRITICAL_SECTION g_lock;
@@ -353,6 +362,9 @@ static void free_ctx(Ctx* c)
     if (c->ssl) wolfSSL_free(c->ssl);
     free(c->out);
     free(c->plain);
+    free(c->skip);
+    free(c->tail);
+    free(c->early);
     c->magic = 0;
     free(c);
 }
@@ -639,6 +651,8 @@ static SECURITY_STATUS shutdown_token(Ctx* c, PSecBufferDesc out, unsigned long 
     return s;
 }
 
+static void absorb(Ctx* c, const BYTE* x, DWORD k);   /* below, with decrypt2 */
+
 static SECURITY_STATUS isc(PCredHandle cred, PCtxtHandle ctx, const char* target, unsigned long req,
                            PSecBufferDesc in, PCtxtHandle newCtx, PSecBufferDesc out, unsigned long* attrs,
                            PTimeStamp expiry)
@@ -728,6 +742,11 @@ static SECURITY_STATUS isc(PCredHandle cred, PCtxtHandle ctx, const char* target
                             ((req & ISC_REQ_ALLOCATE_MEMORY) ? ISC_RET_ALLOCATED_MEMORY : 0);
         if (ret == WOLFSSL_SUCCESS) {
             c->open = 1;
+            /* Records after the server's Finished (TLS 1.3 session tickets, from
+             * many servers) are handed back as EXTRA, but CE's WinINet drops
+             * EXTRA at the end of a handshake. So process them now, and keep a
+             * trailing partial record ourselves; decrypt2 copes either way. */
+            if (extra) absorb(c, (const BYTE*)tok->pvBuffer + (tok->cbBuffer - extra), extra);
             logline("%s: %s %s%s (%lu ms)", c->host[0] ? c->host : "?", wolfSSL_get_version(c->ssl),
                     wolfSSL_get_cipher_name(c->ssl), wolfSSL_session_reused(c->ssl) ? ", resumed" : "",
                     GetTickCount() - c->started);
@@ -939,11 +958,90 @@ static SECURITY_STATUS encrypt2(Ctx* c, PSecBufferDesc d)
     return SEC_E_OK;
 }
 
+/* Keeps a copy of p[0..n) in *buf (n = 0 frees it). */
+static void hold(BYTE** buf, DWORD* len, const BYTE* p, DWORD n)
+{
+    free(*buf);
+    *buf = NULL;
+    *len = 0;
+    if (n == 0) return;
+    *buf = (BYTE*)malloc(n);
+    if (*buf) { memcpy(*buf, p, n); *len = n; }
+}
+
+/* Gives wolfSSL the whole records p[0..n) and reads; plaintext lands in c->plain. */
+static int feed(Ctx* c, const BYTE* p, DWORD n, DWORD* used, int* err)
+{
+    int ret;
+    c->in = p;
+    c->inLen = n;
+    c->inPos = 0;
+    c->outLen = 0;
+    ret = wolfSSL_read(c->ssl, c->plain, MAX_PLAIN);
+    *err = ret > 0 ? 0 : wolfSSL_get_error(c->ssl, ret);
+    *used = c->inPos;
+    if (c->outLen) { logline("%s: dropped %lu bytes wolfSSL wanted to send while reading", c->host, c->outLen); c->outLen = 0; }
+    return ret;
+}
+
+/* After the handshake: processes the whole records in x[0..k) (tickets, mostly),
+ * saves any plaintext for the first DecryptMessage, and keeps a partial record. */
+static void absorb(Ctx* c, const BYTE* x, DWORD k)
+{
+    DWORD need, used = 0, u;
+    long whole = whole_records(x, k, &need);
+    int ret, err;
+    if (whole < 0) return;
+    if (c->plain == NULL && (c->plain = (BYTE*)malloc(MAX_PLAIN)) == NULL) return;
+    while (used < (DWORD)whole) {
+        ret = feed(c, x + used, (DWORD)whole - used, &u, &err);
+        if (ret > 0) {
+            BYTE* e = (BYTE*)realloc(c->early, c->earlyLen + ret);
+            if (e) { memcpy(e + c->earlyLen, c->plain, ret); c->early = e; c->earlyLen += ret; }
+        } else if (err != WOLFSSL_ERROR_WANT_READ) {
+            if (err != WOLFSSL_ERROR_ZERO_RETURN) logline("%s: reading after the handshake failed: %d %s", c->host, err, err_text(err));
+            else c->closed = 1;
+            used += u;
+            break;
+        }
+        used += u;
+        if (u == 0) break;
+    }
+    hold(&c->skip, &c->skipLen, x, used);
+    hold(&c->tail, &c->tailLen, x + used, k - used);
+}
+
+static void set_out(PSecBufferDesc d, BYTE* h, DWORD hl, BYTE* data, DWORD dl, BYTE* t, DWORD tl, BYTE* x, DWORD xl)
+{
+    d->pBuffers[0].BufferType = SECBUFFER_STREAM_HEADER;
+    d->pBuffers[0].pvBuffer = h;
+    d->pBuffers[0].cbBuffer = hl;
+    d->pBuffers[1].BufferType = SECBUFFER_DATA;
+    d->pBuffers[1].pvBuffer = data;
+    d->pBuffers[1].cbBuffer = dl;
+    if (d->cBuffers > 2) {
+        d->pBuffers[2].BufferType = SECBUFFER_STREAM_TRAILER;
+        d->pBuffers[2].pvBuffer = t;
+        d->pBuffers[2].cbBuffer = tl;
+    }
+    if (d->cBuffers > 3) {
+        d->pBuffers[3].BufferType = xl ? SECBUFFER_EXTRA : SECBUFFER_EMPTY;
+        d->pBuffers[3].pvBuffer = xl ? x : NULL;
+        d->pBuffers[3].cbBuffer = xl;
+    }
+}
+
+/* One record's worth of plaintext per call, in place (header | data | trailer
+ * over the record, the rest as EXTRA), as SChannel does. Records without
+ * application data (TLS 1.3 tickets and key updates) never produce an empty
+ * result, which WinINet mishandles: the call goes on to the next record, or
+ * answers SEC_E_INCOMPLETE_MESSAGE and remembers (c->skip) that the bytes it
+ * will be handed again are done. */
 static SECURITY_STATUS decrypt2(Ctx* c, PSecBufferDesc d)
 {
     PSecBuffer b;
-    BYTE* p;
-    DWORD n, need = 0, used;
+    BYTE *p, *q;
+    DWORD n, m, off = 0, need = 0, used;
     long whole;
     int ret, err;
     if (!c->open) return SEC_E_CONTEXT_EXPIRED;
@@ -953,65 +1051,99 @@ static SECURITY_STATUS decrypt2(Ctx* c, PSecBufferDesc d)
     if (b == NULL) return SEC_E_INVALID_TOKEN;
     p = (BYTE*)b->pvBuffer;
     n = b->cbBuffer;
-    if (c->closed) return SEC_I_CONTEXT_EXPIRED;
+    if (c->closed && !c->earlyLen) return SEC_I_CONTEXT_EXPIRED;
+    if (c->plain == NULL && (c->plain = (BYTE*)malloc(MAX_PLAIN)) == NULL) return SEC_E_INSUFFICIENT_MEMORY;
 
-    whole = whole_records(p, n, &need);
+    if (c->earlyLen) {                       /* data that came with the handshake: first, input untouched */
+        DWORD k = c->earlyLen > MAX_PLAIN ? MAX_PLAIN : c->earlyLen;
+        memcpy(c->plain, c->early, k);
+        memmove(c->early, c->early + k, c->earlyLen - k);
+        c->earlyLen -= k;
+        set_out(d, p, 0, c->plain, k, p, 0, p, n);
+        return SEC_E_OK;
+    }
+    if (c->skipLen) {                        /* handed to us again: already done */
+        if (n >= c->skipLen && memcmp(p, c->skip, c->skipLen) == 0) off = c->skipLen;
+        hold(&c->skip, &c->skipLen, NULL, 0);
+    }
+    if (c->tailLen && n - off >= c->tailLen && memcmp(p + off, c->tail, c->tailLen) == 0)
+        hold(&c->tail, &c->tailLen, NULL, 0);    /* the caller kept the partial record itself */
+
+    if (c->tailLen) {                        /* the caller dropped the start of this record: add it */
+        DWORD wl = c->tailLen + (n - off), first, take;
+        BYTE* w = (BYTE*)malloc(wl);
+        if (w == NULL) return SEC_E_INSUFFICIENT_MEMORY;
+        memcpy(w, c->tail, c->tailLen);
+        memcpy(w + c->tailLen, p + off, n - off);
+        whole = whole_records(w, wl, &need);
+        if (whole <= 0) {
+            if (whole < 0) { free(w); logline("%s: data from the server isn't TLS", c->host); return SEC_E_DECRYPT_FAILURE; }
+            hold(&c->tail, &c->tailLen, w, wl);  /* the record so far is ours now... */
+            free(w);
+            hold(&c->skip, &c->skipLen, p, n);   /* ...and this input comes back with more */
+            set_missing(d, 0, need);
+            return SEC_E_INCOMPLETE_MESSAGE;
+        }
+        first = 5 + (((DWORD)w[3] << 8) | w[4]);
+        ret = feed(c, w, first, &used, &err);
+        free(w);
+        take = first - c->tailLen;
+        hold(&c->tail, &c->tailLen, NULL, 0);
+        if (ret <= 0 && err != WOLFSSL_ERROR_WANT_READ && err != WOLFSSL_ERROR_ZERO_RETURN) {
+            logline("%s: decrypting failed: %d %s", c->host, err, err_text(err));
+            return map_error(err);
+        }
+        if (ret > 0) {                       /* plaintext from our copy, so not in place */
+            set_out(d, p, off + take, c->plain, (DWORD)ret, p + off + take, 0, p + off + take, n - off - take);
+            return SEC_E_OK;
+        }
+        if (err == WOLFSSL_ERROR_ZERO_RETURN) {
+            c->closed = 1;
+            set_out(d, p, off + take, p + off + take, 0, p + off + take, 0, p + off + take, n - off - take);
+            return SEC_I_CONTEXT_EXPIRED;
+        }
+        hold(&c->skip, &c->skipLen, p, off + take);
+        return decrypt2(c, d);
+    }
+
+    q = p + off;
+    m = n - off;
+    whole = whole_records(q, m, &need);
     if (whole < 0) {
         logline("%s: data from the server isn't TLS", c->host);
         return SEC_E_DECRYPT_FAILURE;
     }
     if (whole == 0) {
+        if (off) hold(&c->skip, &c->skipLen, p, off);
         set_missing(d, 0, need);
         return SEC_E_INCOMPLETE_MESSAGE;
     }
-    if (c->plain == NULL && (c->plain = (BYTE*)malloc(MAX_PLAIN)) == NULL) return SEC_E_INSUFFICIENT_MEMORY;
-
-    c->in = p;
-    c->inLen = (DWORD)whole;
-    c->inPos = 0;
-    c->outLen = 0;
-    ret = wolfSSL_read(c->ssl, c->plain, MAX_PLAIN);
-    err = ret > 0 ? 0 : wolfSSL_get_error(c->ssl, ret);
-    used = c->inPos;
-    if (c->outLen) { logline("%s: dropped %lu bytes wolfSSL wanted to send while reading", c->host, c->outLen); c->outLen = 0; }
-
+    ret = feed(c, q, (DWORD)whole, &used, &err);
     if (ret <= 0 && err != WOLFSSL_ERROR_WANT_READ && err != WOLFSSL_ERROR_ZERO_RETURN) {
         logline("%s: decrypting failed: %d %s", c->host, err, err_text(err));
         return map_error(err);
     }
-    if (ret > (int)used || (ret > 0 && used < 5 + (DWORD)ret)) {
-        logline("%s: plaintext larger than the records it came from", c->host);   /* can't happen */
-        return SEC_E_INTERNAL_ERROR;
-    }
-
-    /* Results in place: header | data | trailer cover the records used; any rest is EXTRA. */
-    {
-        DWORD plain = ret > 0 ? (DWORD)ret : 0;
-        DWORD hl = plain ? 5 : used, tl;
-        tl = used - hl - plain;
-        if (plain) memmove(p + 5, c->plain, plain);
-        d->pBuffers[0].BufferType = SECBUFFER_STREAM_HEADER;
-        d->pBuffers[0].pvBuffer = p;
-        d->pBuffers[0].cbBuffer = hl;
-        d->pBuffers[1].BufferType = SECBUFFER_DATA;
-        d->pBuffers[1].pvBuffer = p + hl;
-        d->pBuffers[1].cbBuffer = plain;
-        if (d->cBuffers > 2) {
-            d->pBuffers[2].BufferType = SECBUFFER_STREAM_TRAILER;
-            d->pBuffers[2].pvBuffer = p + hl + plain;
-            d->pBuffers[2].cbBuffer = tl;
+    if (ret > 0) {
+        DWORD plain = (DWORD)ret;
+        if (used < 5 + plain) {
+            logline("%s: plaintext larger than the records it came from", c->host);   /* can't happen */
+            return SEC_E_INTERNAL_ERROR;
         }
-        if (d->cBuffers > 3) {
-            d->pBuffers[3].BufferType = n > used ? SECBUFFER_EXTRA : SECBUFFER_EMPTY;
-            d->pBuffers[3].pvBuffer = n > used ? p + used : NULL;
-            d->pBuffers[3].cbBuffer = n > used ? n - used : 0;
-        }
+        memmove(q + 5, c->plain, plain);
+        set_out(d, p, off + 5, q + 5, plain, q + 5 + plain, used - 5 - plain, q + used, m - used);
+        return SEC_E_OK;
     }
     if (err == WOLFSSL_ERROR_ZERO_RETURN) {
         c->closed = 1;
+        set_out(d, p, off + used, q + used, 0, q + used, 0, q + used, m - used);
         return SEC_I_CONTEXT_EXPIRED;
     }
-    return SEC_E_OK;
+    /* Only records without application data: on to the next, or ask for more. */
+    hold(&c->skip, &c->skipLen, p, off + used);
+    if (used == 0) { set_missing(d, 0, 5); return SEC_E_INCOMPLETE_MESSAGE; }   /* can't happen */
+    if (m > used) return decrypt2(c, d);
+    set_missing(d, 0, 5);
+    return SEC_E_INCOMPLETE_MESSAGE;
 }
 
 /* ---- attributes ---------------------------------------------------------------- */

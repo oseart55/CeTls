@@ -148,6 +148,22 @@ already uses.
   with every cipher suite, a server with both RSA and ECDSA certificates,
   P-256-only servers, and resumption for TLS 1.3 and 1.2 (with and without
   tickets).
+  On the device 1.2.0 failed with TLS 1.3 servers that send their session
+  tickets in the same flight as their Finished (howsmyssl's Go server,
+  GitHub): AES-GCM authentication failures. CE's WinINet drops the EXTRA
+  bytes the last InitializeSecurityContext call hands back, so those ticket
+  records never reached wolfSSL and the record numbers went out of step.
+  TLS 1.2 never had anything after the Finished. It also seemed to mishandle
+  a DecryptMessage that returns no data (a ticket on its own).
+- **1.2.1**: CeTls processes the records after the Finished itself and keeps
+  a trailing partial record, so it works whether or not the caller passes
+  EXTRA back; and a record with no application data never produces an empty
+  result: DecryptMessage goes on to the next record, or answers
+  SEC_E_INCOMPLETE_MESSAGE and skips the bytes it already handled when they
+  come back. The host test has a Go TLS server (tickets with the Finished)
+  and a WinINet-like client mode that drops EXTRA after the handshake and
+  fails on empty results; 2,880 runs over read sizes from 1 byte to 16 KB
+  passed against Go and OpenSSL.
 
 ## CeTls itself
 

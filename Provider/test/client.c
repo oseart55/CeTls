@@ -95,6 +95,7 @@ again:   /* RESUME=1: a second connection in the same process, to test resumptio
         else n = 0;
         if (r == SEC_E_OK) break;
     }
+    if (getenv("IGNORE_EXTRA") && *getenv("IGNORE_EXTRA") && n) { printf("dropping %d bytes after the handshake, as CE's WinINet does\n", n); n = 0; }
     printf("handshake OK (incomplete %d, extra %d, leftover %d)\n", incomplete, extra, n);
 
     {
@@ -160,6 +161,7 @@ again:   /* RESUME=1: a second connection in the same process, to test resumptio
                 }
                 records++;
                 if (got == 0) zero++;
+                if (got == 0 && r == SEC_E_OK && getenv("STRICT") && *getenv("STRICT")) { printf("empty DecryptMessage result\n"); return 1; }
                 if (ex) { memmove(io, ex->pvBuffer, ex->cbBuffer); n = ex->cbBuffer; need_read = 0; }
                 else { n = 0; need_read = 1; }
             }

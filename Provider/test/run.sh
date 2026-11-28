@@ -39,7 +39,7 @@ run() {  # name, server options, seed, read size, pad to 16 KB?, token buffers?,
   cert=${8:-leaf}
   openssl s_server -accept 4434 -cert $cert.crt -key $cert.key -cert_chain ca.crt -WWW -quiet $2 >/dev/null 2>&1 &
   sp=$!; sleep 0.6
-  out=$(PAD=$5 TOKENBUF=$6 RESUME=$7 timeout 60 ./client localhost 4434 /big.txt $3 $4 got.bin 2>&1 || true)
+  out=$(PAD=$5 TOKENBUF=$6 RESUME=$7 STRICT=1 timeout 60 ./client localhost 4434 /big.txt $3 $4 got.bin 2>&1 || true)
   [ "$7" = 1 ] && { echo "$out" | grep -q "^cetls: localhost: .*resumed" || { echo "  (not resumed)"; fails=$((fails+1)); }; }
   [ -f leaf.der ] && { openssl x509 -inform der -in leaf.der -noout -text | grep -q rsaEncryption || { echo "  (not the RSA certificate)"; fails=$((fails+1)); }; rm -f leaf.der; }
   kill $sp 2>/dev/null; wait $sp 2>/dev/null || true
@@ -73,6 +73,36 @@ run "TLS 1.3 P-256 only"     "-tls1_3 -groups P-256"                29 900
 run "TLS 1.3 resumed"        ""                                     30 700   "" "" 1
 run "TLS 1.2 resumed"        "-tls1_2"                              31 700   "" "" 1
 run "TLS 1.2 ticket off"     "-tls1_2 -no_ticket"                   32 700   "" "" 1
+# Go's server sends tickets with its Finished; CE's WinINet drops the handshake's
+# EXTRA (IGNORE_EXTRA), and mishandles empty DecryptMessage results (STRICT).
+if command -v go >/dev/null 2>&1 && (cd "$ROOT/Provider/test/goserver" && go build -o "$T/goserver" . 2>/dev/null); then
+  cat leaf.crt ca.crt > chain.crt
+  gorun() {  # name, seed, read size, ignore extra?, TLS 1.2 only?
+    ./goserver . 4435 $5 >/dev/null 2>&1 &
+    sp=$!; sleep 0.8
+    out=$(IGNORE_EXTRA=$4 STRICT=1 timeout 60 ./client localhost 4435 /big.txt $2 $3 got.bin 2>&1 || true)
+    kill $sp 2>/dev/null; wait $sp 2>/dev/null || true
+    hs=$(echo "$out" | sed -n 's/^cetls: localhost: \([^(]*\).*/\1/p' | head -1)
+    body=$(python3 -c "
+import sys
+try: d=open('got.bin','rb').read()
+except OSError: print('-'); sys.exit()
+i=d.find(b'\r\n\r\n'); print('MATCHES' if d[i+4:]==open('big.txt','rb').read() else 'DIFFERS')")
+    printf "%-24s read %-6s %-38s %s\n" "$1" "$3" "${hs:--}" "$body"
+    [ "$body" = "MATCHES" ] || { echo "$out" | tail -3; fails=$((fails+1)); }
+    rm -f got.bin leaf.der
+  }
+  gorun "Go TLS 1.3"                 40 1500
+  gorun "Go TLS 1.3"                 41 7
+  gorun "Go TLS 1.3, WinINet-like"   42 1      1
+  gorun "Go TLS 1.3, WinINet-like"   43 5      1
+  gorun "Go TLS 1.3, WinINet-like"   44 37     1
+  gorun "Go TLS 1.3, WinINet-like"   45 700    1
+  gorun "Go TLS 1.3, WinINet-like"   46 16500  1
+  gorun "Go TLS 1.2, WinINet-like"   47 300    1  12
+else
+  echo "(no Go: skipping the Go server cases)"
+fi
 export CETLS_NoTls13=1
 run "TLS 1.3 off (NoTls13)"  ""                                     33 900
 echo "$out" | grep -q "^cetls: localhost: TLSv1.2" || { echo "  (NoTls13 didn't keep it to TLS 1.2)"; fails=$((fails+1)); }
