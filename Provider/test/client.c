@@ -51,7 +51,7 @@ int main(int argc, char** argv)
     unsigned long attrs;
     SECURITY_STATUS r;
     static char io[65536];
-    int n = 0, first = 1, total = 0, records = 0, zero = 0, incomplete = 0, extra = 0;
+    int n = 0, first = 1, total = 0, records = 0, zero = 0, incomplete = 0, extra = 0, round = 0;
     SOCKET s;
     struct sockaddr_in a;
     SecPkgContext_StreamSizes sz;
@@ -66,6 +66,9 @@ int main(int argc, char** argv)
     r = ((ACH)t->fn[2])(NULL, "Microsoft Unified Security Protocol Provider", 2, NULL, &sc, NULL, NULL, &cred, &ts);
     if (r) { printf("ACH %08lx\n", (unsigned long)r); return 1; }
 
+again:   /* RESUME=1: a second connection in the same process, to test resumption */
+    n = 0; first = 1; total = records = zero = incomplete = extra = 0;
+    remove(argc > 6 ? argv[6] : "got.bin");
     s = socket(AF_INET, SOCK_STREAM, 0);
     a.sin_family = AF_INET; a.sin_port = htons(port); a.sin_addr.s_addr = inet_addr("127.0.0.1");
     if (connect(s, (struct sockaddr*)&a, sizeof(a))) { printf("connect failed\n"); return 1; }
@@ -180,5 +183,6 @@ int main(int argc, char** argv)
     }
     ((DSC)t->fn[8])(&ctx);
     closesocket(s);
+    if (getenv("RESUME") && round++ == 0) goto again;
     return 0;
 }

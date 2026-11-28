@@ -39,9 +39,10 @@
 #include <wolfssl/ssl.h>
 #include <wolfssl/error-ssl.h>
 #include <wolfssl/wolfcrypt/error-crypt.h>
+#include <wolfssl/internal.h>        /* InitSuitesHashSigAlgo: RSA-only signature algorithms */
 
-#define CETLS_VERSION 0x00010100          /* 1.1.0 */
-#define CETLS_VERSION_TEXT "1.1.0"
+#define CETLS_VERSION 0x00010200          /* 1.2.0 */
+#define CETLS_VERSION_TEXT "1.2.0"
 
 #define CRED_MAGIC 0x43544c43             /* 'CTLC' */
 #define CTX_MAGIC  0x43544c58             /* 'CTLX' */
@@ -77,11 +78,14 @@
 static const char PACKAGE_A[] = "Microsoft Unified Security Protocol Provider";
 static const WCHAR PACKAGE_W[] = L"Microsoft Unified Security Protocol Provider";
 static const char COMMENT_A[] = "CeTls " CETLS_VERSION_TEXT " (wolfSSL)";
-static const WCHAR COMMENT_W[] = L"CeTls " L"1.1.0" L" (wolfSSL)";
+static const WCHAR COMMENT_W[] = L"CeTls " L"1.2.0" L" (wolfSSL)";
 
 /* RSA-authenticated suites only (see user_settings.h), strongest first; static
  * RSA and CBC last, for old servers. */
+/* TLS 1.3 first; then TLS 1.2 with forward secrecy (RSA certificates only);
+ * then static-RSA suites, which only old servers still pick. */
 static const char CIPHERS[] =
+    "TLS13-AES128-GCM-SHA256:TLS13-CHACHA20-POLY1305-SHA256:TLS13-AES256-GCM-SHA384:"
     "ECDHE-RSA-AES128-GCM-SHA256:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-RSA-CHACHA20-POLY1305:"
     "ECDHE-RSA-AES128-SHA256:ECDHE-RSA-AES256-SHA384:ECDHE-RSA-AES128-SHA:ECDHE-RSA-AES256-SHA:"
     "AES128-GCM-SHA256:AES256-GCM-SHA384:AES128-SHA256:AES256-SHA256:AES128-SHA:AES256-SHA";
@@ -114,6 +118,12 @@ typedef struct {
 } Ctx;
 
 static CRITICAL_SECTION g_lock;
+
+/* Resumption: the last session per host, so the next connection to it skips the
+ * full handshake (a TLS 1.3 ticket or a TLS 1.2 session). Guarded by g_lock. */
+#define SESSIONS 16
+static struct { char host[256]; WOLFSSL_SESSION* sess; } g_sess[SESSIONS];
+static int g_sessNext;
 static WOLFSSL_CTX* g_ctx;
 static int g_inited;
 static WCHAR g_log[MAX_PATH];
@@ -254,6 +264,17 @@ static int init_wolfssl(void)
                     logline("allowing TLS 1.0 failed - TLS 1.1 and 1.2 only");
                 if (wolfSSL_CTX_set_cipher_list(g_ctx, CIPHERS) != WOLFSSL_SUCCESS)
                     logline("setting the cipher list failed - using wolfSSL's defaults");
+                if (reg_dword(L"NoTls13") && wolfSSL_CTX_SetMaxVersion(g_ctx, WOLFSSL_TLSV1_2) == WOLFSSL_SUCCESS)
+                    logline("TLS 1.3 off (NoTls13)");
+                /* Only RSA signature algorithms: servers that also have an ECDSA
+                 * certificate then send their RSA one, which crypt32 can check. */
+                if (g_ctx->suites)
+                    InitSuitesHashSigAlgo(g_ctx->suites->hashSigAlgo, SIG_RSA, 1, 1, 0, &g_ctx->suites->hashSigAlgoSz);
+                {
+                    int groups[] = { WOLFSSL_X25519MLKEM768, WOLFSSL_ECC_X25519, WOLFSSL_ECC_SECP256R1, WOLFSSL_ECC_SECP384R1 };
+                    if (wolfSSL_CTX_set_groups(g_ctx, groups, 4) != WOLFSSL_SUCCESS)
+                        logline("setting the key exchange groups failed - using wolfSSL's defaults");
+                }
                 wolfSSL_CTX_SetIORecv(g_ctx, recv_cb);
                 wolfSSL_CTX_SetIOSend(g_ctx, send_cb);
             } else
@@ -264,6 +285,43 @@ static int init_wolfssl(void)
     ok = g_ctx != NULL;
     LeaveCriticalSection(&g_lock);
     return ok;
+}
+
+/* ---- resumption ---------------------------------------------------------------- */
+
+/* A private copy of the cached session for host (free it), or NULL. */
+static WOLFSSL_SESSION* sess_get(const char* host)
+{
+    WOLFSSL_SESSION* copy = NULL;
+    int i;
+    EnterCriticalSection(&g_lock);
+    for (i = 0; i < SESSIONS; i++)
+        if (g_sess[i].sess && strcmp(g_sess[i].host, host) == 0) {
+            copy = wolfSSL_SESSION_dup(g_sess[i].sess);    /* wolfSSL_set_session skips expired ones */
+            break;
+        }
+    LeaveCriticalSection(&g_lock);
+    return copy;
+}
+
+static void sess_put(const char* host, WOLFSSL* ssl)
+{
+    WOLFSSL_SESSION* live = wolfSSL_get1_session(ssl);
+    WOLFSSL_SESSION* sess;
+    int i, slot = -1;
+    if (live == NULL) return;
+    sess = wolfSSL_SESSION_dup(live);
+    wolfSSL_SESSION_free(live);
+    if (sess == NULL) return;
+    EnterCriticalSection(&g_lock);
+    for (i = 0; i < SESSIONS; i++)
+        if (g_sess[i].sess && strcmp(g_sess[i].host, host) == 0) { slot = i; break; }
+    if (slot < 0) { slot = g_sessNext; g_sessNext = (g_sessNext + 1) % SESSIONS; }
+    if (g_sess[slot].sess) wolfSSL_SESSION_free(g_sess[slot].sess);
+    g_sess[slot].sess = sess;
+    strncpy(g_sess[slot].host, host, sizeof(g_sess[slot].host) - 1);
+    g_sess[slot].host[sizeof(g_sess[slot].host) - 1] = 0;
+    LeaveCriticalSection(&g_lock);
 }
 
 /* ---- handles ---------------------------------------------------------------- */
@@ -287,6 +345,7 @@ static Ctx* get_ctx(PCtxtHandle h)
 static void free_ctx(Ctx* c)
 {
     if (c == NULL) return;
+    if (c->ssl && c->open && c->host[0]) sess_put(c->host, c->ssl);   /* after any TLS 1.3 tickets arrived */
     if (c->leaf) CertFreeCertificateContext(c->leaf);
     if (c->store) CertCloseStore(c->store, 0);
     if (c->ssl) wolfSSL_free(c->ssl);
@@ -612,6 +671,15 @@ static SECURITY_STATUS isc(PCredHandle cred, PCtxtHandle ctx, const char* target
             if (!is_ip_literal(c->host))
                 wolfSSL_UseSNI(c->ssl, WOLFSSL_SNI_HOST_NAME, c->host, (unsigned short)strlen(c->host));
         }
+        /* Two TLS 1.3 key shares, so most servers need no extra round trip:
+         * the post-quantum hybrid and plain X25519. */
+        wolfSSL_UseKeyShare(c->ssl, WOLFSSL_X25519MLKEM768);
+        wolfSSL_UseKeyShare(c->ssl, WOLFSSL_ECC_X25519);
+        wolfSSL_UseSessionTicket(c->ssl);
+        if (c->host[0] && !reg_dword(L"NoResume")) {
+            WOLFSSL_SESSION* sess = sess_get(c->host);
+            if (sess) { wolfSSL_set_session(c->ssl, sess); wolfSSL_SESSION_free(sess); }
+        }
         if (newCtx) { newCtx->dwLower = (ULONG_PTR)c; newCtx->dwUpper = CTX_MAGIC; }
     }
 
@@ -658,8 +726,9 @@ static SECURITY_STATUS isc(PCredHandle cred, PCtxtHandle ctx, const char* target
                             ((req & ISC_REQ_ALLOCATE_MEMORY) ? ISC_RET_ALLOCATED_MEMORY : 0);
         if (ret == WOLFSSL_SUCCESS) {
             c->open = 1;
-            logline("%s: %s %s (%lu ms)", c->host[0] ? c->host : "?", wolfSSL_get_version(c->ssl),
-                    wolfSSL_get_cipher_name(c->ssl), GetTickCount() - c->started);
+            logline("%s: %s %s%s (%lu ms)", c->host[0] ? c->host : "?", wolfSSL_get_version(c->ssl),
+                    wolfSSL_get_cipher_name(c->ssl), wolfSSL_session_reused(c->ssl) ? ", resumed" : "",
+                    GetTickCount() - c->started);
             return SEC_E_OK;
         }
         return SEC_I_CONTINUE_NEEDED;

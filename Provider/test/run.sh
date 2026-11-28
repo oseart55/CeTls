@@ -28,15 +28,20 @@ gcc -O1 -w -DCETLS_HOST_TEST -DWOLFSSL_USER_SETTINGS -DUNICODE -I"$ROOT/Provider
 openssl req -x509 -newkey rsa:2048 -nodes -keyout ca.key -out ca.crt -days 2 -subj "/CN=Test CA" 2>/dev/null
 openssl req -newkey rsa:2048 -nodes -keyout leaf.key -out leaf.csr -subj "/CN=localhost" 2>/dev/null
 openssl x509 -req -in leaf.csr -CA ca.crt -CAkey ca.key -CAcreateserial -out leaf.crt -days 2 2>/dev/null
+openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout ec.key -out ec.csr -subj "/CN=localhost" 2>/dev/null
+openssl x509 -req -in ec.csr -CA ca.crt -CAkey ca.key -CAcreateserial -out ec.crt -days 2 2>/dev/null
 python3 -c "
 import random; random.seed(5)
 open('big.txt','w').write(''.join('line %06d %s\n'%(i,'x'*random.randint(0,120)) for i in range(6000)))"
 
 fails=0
-run() {  # name, server options, seed, read size, pad the request to 16 KB?
-  openssl s_server -accept 4434 -cert leaf.crt -key leaf.key -cert_chain ca.crt -WWW -quiet $2 >/dev/null 2>&1 &
+run() {  # name, server options, seed, read size, pad to 16 KB?, token buffers?, resume?, server cert
+  cert=${8:-leaf}
+  openssl s_server -accept 4434 -cert $cert.crt -key $cert.key -cert_chain ca.crt -WWW -quiet $2 >/dev/null 2>&1 &
   sp=$!; sleep 0.6
-  out=$(PAD=$5 TOKENBUF=$6 timeout 60 ./client localhost 4434 /big.txt $3 $4 got.bin 2>&1 || true)
+  out=$(PAD=$5 TOKENBUF=$6 RESUME=$7 timeout 60 ./client localhost 4434 /big.txt $3 $4 got.bin 2>&1 || true)
+  [ -n "$7" ] && { echo "$out" | grep -q "^cetls: localhost: .*resumed" || { echo "  (not resumed)"; fails=$((fails+1)); }; }
+  [ -f leaf.der ] && { openssl x509 -inform der -in leaf.der -noout -text | grep -q rsaEncryption || { echo "  (not the RSA certificate)"; fails=$((fails+1)); }; rm -f leaf.der; }
   kill $sp 2>/dev/null; wait $sp 2>/dev/null || true
   hs=$(echo "$out" | sed -n 's/^cetls: localhost: \([^(]*\).*/\1/p' | head -1)
   body=$(python3 -c "
@@ -48,18 +53,26 @@ i=d.find(b'\r\n\r\n'); print('MATCHES' if d[i+4:]==open('big.txt','rb').read() e
   case "$1" in *refuse*) [ "$body" = "-" ] || fails=$((fails+1));; *) [ "$body" = "MATCHES" ] || fails=$((fails+1));; esac
   rm -f got.bin
 }
-run "TLS 1.2"                ""                                     11 1
-run "TLS 1.2"                ""                                     12 7
-run "TLS 1.2"                ""                                     13 16500
-run "TLS 1.2 token buffers" ""                                     24 900   1 1
-run "TLS 1.2 ChaCha20"       "-cipher ECDHE-RSA-CHACHA20-POLY1305"  14 300   1
-run "TLS 1.2 AES256-GCM"     "-cipher ECDHE-RSA-AES256-GCM-SHA384"  15 900   1
-run "TLS 1.2 ECDHE CBC"      "-cipher ECDHE-RSA-AES128-SHA"         16 450   1
-run "TLS 1.2 static RSA"     "-cipher AES256-SHA256"                17 700   1
+run "TLS 1.2"                "-tls1_2"                                     11 1
+run "TLS 1.2"                "-tls1_2"                                     12 7
+run "TLS 1.2"                "-tls1_2"                                     13 16500
+run "TLS 1.2 token buffers" "-tls1_2"                                     24 900   1 1
+run "TLS 1.2 ChaCha20"       "-tls1_2 -cipher ECDHE-RSA-CHACHA20-POLY1305"  14 300   1
+run "TLS 1.2 AES256-GCM"     "-tls1_2 -cipher ECDHE-RSA-AES256-GCM-SHA384"  15 900   1
+run "TLS 1.2 ECDHE CBC"      "-tls1_2 -cipher ECDHE-RSA-AES128-SHA"      16 450   1
+run "TLS 1.2 static RSA"     "-tls1_2 -cipher AES256-SHA256"           17 700   1
 run "TLS 1.1"                "-tls1_1 -cipher DEFAULT:@SECLEVEL=0"  19 333   1
 run "TLS 1.0"                "-tls1 -cipher DEFAULT:@SECLEVEL=0"    20 1000  1
 run "TLS 1.0 static RSA"     "-tls1 -cipher AES128-SHA:@SECLEVEL=0" 21 5     1
-run "TLS 1.3 only (refuse)"  "-tls1_3"                              22 1500
-run "ECDSA only (refuse)"    "-cipher ECDHE-ECDSA-AES128-GCM-SHA256" 23 1500
+run "TLS 1.3"                ""                                     22 1500
+run "TLS 1.3 only"           "-tls1_3"                              25 3
+run "TLS 1.3 ChaCha20"       "-tls1_3 -ciphersuites TLS_CHACHA20_POLY1305_SHA256" 26 800 1
+run "TLS 1.3 AES256"         "-tls1_3 -ciphersuites TLS_AES_256_GCM_SHA384" 27 16500
+run "TLS 1.3 RSA+ECDSA certs" "-tls1_3 -dcert ec.crt -dkey ec.key"  28 900
+run "TLS 1.3 P-256 only"     "-tls1_3 -groups P-256"                29 900
+run "TLS 1.3 resumed"        ""                                     30 700   "" "" 1
+run "TLS 1.2 resumed"        "-tls1_2"                              31 700   "" "" 1
+run "TLS 1.2 ticket off"     "-tls1_2 -no_ticket"                   32 700   "" "" 1
+run "ECDSA only (refuse)"    ""                                     23 1500  "" "" "" ec
 rm -rf "$T"
 [ $fails -eq 0 ] && echo "all passed" || { echo "$fails FAILED"; exit 1; }

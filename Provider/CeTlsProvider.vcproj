@@ -308,6 +308,18 @@
 				>
 			</File>
 			<File
+				RelativePath="..\third_party\wolfssl\wolfcrypt\src\sha3.c"
+				>
+			</File>
+			<File
+				RelativePath="..\third_party\wolfssl\wolfcrypt\src\wc_mlkem.c"
+				>
+			</File>
+			<File
+				RelativePath="..\third_party\wolfssl\wolfcrypt\src\wc_mlkem_poly.c"
+				>
+			</File>
+			<File
 				RelativePath="..\third_party\wolfssl\wolfcrypt\src\sp_c32.c"
 				>
 			</File>

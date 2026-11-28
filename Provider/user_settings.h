@@ -3,10 +3,12 @@
  * Based on CeHttps's settings (same device, same wolfSSL), with these changes:
  *   - TLS 1.0 / 1.1 kept as a fallback (the ROM SChannel's only protocols), so
  *     servers that work today keep working; TLS 1.2 is preferred.
- *   - No TLS 1.3 yet: WinINet checks certificates itself, and this device's
- *     crypt32 is only known to handle RSA. The TLS 1.2 cipher suites are
- *     limited to RSA authentication, which makes servers send an RSA
- *     certificate; TLS 1.3 has no such lever without OPENSSL_EXTRA.
+ *   - TLS 1.3, preferred, with the hybrid post-quantum key exchange
+ *     X25519MLKEM768 (and X25519 / P-256 / P-384). WinINet checks certificates
+ *     itself and this device's crypt32 only handles RSA, so CeTls offers only
+ *     RSA signature algorithms (cetls.c), which makes servers send an RSA
+ *     certificate; the TLS 1.2 suites are limited to RSA authentication too.
+ *   - Session tickets and resumption (cetls.c keeps a small per-host cache).
  *   - Static-RSA key exchange for old servers.
  *   - The peer's whole certificate chain is kept, to hand to WinINet.
  *
@@ -59,7 +61,10 @@
 #undef _WINSOCKAPI_
 
 /* -------------------------------------------------------------- protocol */
-/* TLS 1.0 - 1.2 (no WOLFSSL_TLS13, no NO_OLD_TLS: see the top of this file) */
+/* TLS 1.0 - 1.3 (no NO_OLD_TLS: see the top of this file) */
+#define WOLFSSL_TLS13
+#define WOLFSSL_TLS13_MIDDLEBOX_COMPAT  /* look like TLS 1.2 to old middleboxes */
+#define HAVE_SESSION_TICKET     /* resumption: TLS 1.3 tickets, TLS 1.2 tickets */
 #define WOLFSSL_STATIC_RSA      /* RSA key exchange, for old servers           */
 #define WOLFSSL_ALLOW_TLSV10    /* wolfSSL leaves TLS 1.0 out unless asked     */
 #define SESSION_CERTS           /* keep the peer's chain for WinINet's check   */
@@ -95,6 +100,18 @@
 #define HAVE_POLY1305
 #define WOLFSSL_SHA384
 #define WOLFSSL_SHA512
+
+/* ML-KEM-768 for the hybrid X25519MLKEM768 key exchange (TLS 1.3) */
+#define WOLFSSL_HAVE_MLKEM
+#define WOLFSSL_WC_MLKEM
+#define WOLFSSL_NO_ML_KEM_512
+#define WOLFSSL_NO_ML_KEM_1024
+#define WOLFSSL_PQC_HYBRIDS
+#define WOLFSSL_TLS_NO_MLKEM_STANDALONE
+#define WC_MLKEM_NO_ASM
+#define WOLFSSL_SHA3
+#define WOLFSSL_SHAKE128
+#define WOLFSSL_SHAKE256
 
 #define NO_DSA
 #define NO_DH

@@ -135,6 +135,19 @@ already uses.
   already there from RootTest, and crypt32 verified every one, so SHA-384 and
   SHA-512 signatures work) api.github.com works too: 4 of 5 sites. Only
   Wikipedia fails, for its ECDSA-only certificate.
+- **1.2.0**: faster and stronger. TLS 1.3 (preferred; TLS 1.2 to 1.0 still
+  work for older servers), with the hybrid post-quantum key exchange
+  X25519MLKEM768 offered first and X25519 alongside, so most servers need no
+  extra round trip. Only RSA signature algorithms are offered, so servers that
+  have both an RSA and an ECDSA certificate send the RSA one, which crypt32 can
+  check. Session resumption: CeTls keeps the last session per host (16 hosts,
+  per program) and resumes it on the next connection, TLS 1.3 tickets or TLS
+  1.2 sessions/tickets, which skips the expensive part of the handshake; the
+  log line says "resumed". Switches, under `HKLM\Software\CeTls` (DWORD 1):
+  `NoTls13` (TLS 1.2 at most) and `NoResume`. The host test covers TLS 1.3
+  with every cipher suite, a server with both RSA and ECDSA certificates,
+  P-256-only servers, and resumption for TLS 1.3 and 1.2 (with and without
+  tickets).
 
 ## CeTls itself
 
