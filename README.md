@@ -164,6 +164,8 @@ already uses.
   and a WinINet-like client mode that drops EXTRA after the handshake and
   fails on empty results; 2,880 runs over read sizes from 1 byte to 16 KB
   passed against Go and OpenSSL.
+- **1.2.2**: `CeTls.exe /install /quiet` installs without asking or testing
+  (exit code 0 = installed), so Tune-up can switch CeTls on and off.
 
 ## CeTls itself
 

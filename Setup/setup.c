@@ -8,6 +8,8 @@
  *
  *   CeTls.exe                  interactive: install, test or uninstall
  *   CeTls.exe /refresh /quiet  after an App Store update: update the installed copy
+ *   CeTls.exe /install /quiet  install without asking or testing (Tune-up's switch);
+ *                              exit code 0 if installed, 1 if not
  *   CeTls.exe /uninstall /quiet  App Store's uninstall hook
  *   CeTls.exe /test            (internal) the WinINet test, in a fresh process
  *   CeTls.exe /finish          (internal) at startup: finish an uninstall that
@@ -25,7 +27,7 @@
 #include <stdio.h>
 #include <string.h>
 
-#define VERSION "1.2.1"
+#define VERSION "1.2.2"
 #define TITLE L"CeTls"
 #define TARGET L"\\Windows\\schannel.dll"
 #define CLEANUP_EXE L"\\Windows\\CeTlsCleanup.exe"
@@ -519,6 +521,12 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPWSTR cmd, int show)
                      L"Couldn't remove \\Windows\\schannel.dll. Delete it in File Explorer, or do a clean boot.",
             MB_OK | MB_ICONINFORMATION);
         return 0;
+    }
+    if (_wcsnicmp(cmd, L"/install", 8) == 0) {
+        logline("CeTls %s: install requested", VERSION);
+        st = state();
+        if (st == ST_OURS_CURRENT) return 0;
+        return install() ? 0 : 1;
     }
     if (_wcsnicmp(cmd, L"/refresh", 8) == 0) {
         st = state();
